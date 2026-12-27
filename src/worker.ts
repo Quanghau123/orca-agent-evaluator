@@ -980,20 +980,6 @@ export function createWorker(deps: WorkerDeps = {}) {
       }
     )
 
-    orca.panels.handle(
-      'eval.setRunSkills',
-      async ({ runId, skills }: { runId: string; skills: string[] }) => {
-        const cleanSkills = Array.from(
-          new Set(skills.map((s) => s.trim().toLowerCase()).filter(Boolean))
-        )
-        const runs = await readStoredRuns(orca)
-        const updated = runs.map((r) => (r.id === runId ? { ...r, skillsUsed: cleanSkills } : r))
-        await saveStoredRuns(orca, updated)
-        lastNotice = 'Đã cập nhật danh sách Skill cho phiên chạy.'
-        return buildAndSyncUi()
-      }
-    )
-
     orca.panels.handle('eval.deleteRun', async ({ runId }: { runId: string }) => {
       const runs = await readStoredRuns(orca)
       const remaining = runs.filter((r) => r.id !== runId)

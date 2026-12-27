@@ -174,7 +174,6 @@ declare module 'orca' {
     'eval.syncSessions': { output: EvalSnapshot }
     'eval.voteRun': { input: { runId: string; vote: UserVote }; output: EvalSnapshot }
     'eval.overrideTaskType': { input: { runId: string; taskType: TaskType }; output: EvalSnapshot }
-    'eval.setRunSkills': { input: { runId: string; skills: string[] }; output: EvalSnapshot }
     'eval.saveDeepEvalConfig': {
       input: { provider: DeepEvalProvider; model?: string; apiKey?: string }
       output: EvalSnapshot

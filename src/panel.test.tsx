@@ -47,6 +47,14 @@ const SAMPLE_SNAPSHOT: EvalSnapshot = {
       finalScore: 4.8,
       confidence: 'verified',
       userVote: null,
+      breakdown: {
+        outcomePts: 40,
+        cleanlinessPts: 23,
+        tokenPts: 15,
+        speedPts: 15,
+        total100: 93,
+        voteDelta: 0
+      },
       reasons: ['Agent hoàn thành phiên chạy', 'Test chạy đạt 100%'],
       startedAt: 1000,
       finishedAt: 121_000
@@ -133,9 +141,16 @@ test('panel renders 3 tabs, displays recommendations, and sends vote requests', 
   assert.ok(panel.find({ text: /4\.8★/ }))
   assert.ok(panel.find({ text: /claude đạt 4\.8★ dựa trên 1 phiên/ }))
 
-  // Switch to Sessions tab and cast thumb-up vote.
+  // Switch to Sessions tab, verify auto-detected skill badge, no manual skills input, and vote.
   await panel.select({ type: 'Tabs' }, 'sessions')
   assert.ok(panel.find({ text: 'Fix lock race' }))
+  assert.ok(panel.find({ text: 'skill: aiagent-test-crafting' }))
+  await panel.toggle({ type: 'Collapsible', label: 'Xem lý do chấm điểm & Chỉnh sửa' })
+  assert.ok(panel.find({ text: /40\/40 đ/ }))
+  assert.ok(panel.find({ text: /93\/100 đ/ }))
+  assert.equal(panel.find({ type: 'Input', label: /Gắn \/ sửa Skills/i }), null)
+  assert.ok(panel.find({ type: 'Select', label: 'Đổi loại việc' }))
+  assert.ok(panel.find({ type: 'Button', text: 'Xóa phiên' }))
   await panel.press({ type: 'Button', text: 'Tốt' })
   assert.deepEqual(voted, { runId: 'r1', vote: 'up' })
 

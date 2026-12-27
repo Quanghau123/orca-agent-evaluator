@@ -64,7 +64,7 @@ Thay vì chấm điểm cảm tính hay chấm "ảo" mọi phiên chat đều 4
    - Bạn có thể bấm **`Tốt`** (`+0.5★`) hoặc **`Chưa ổn`** (`-0.8★`) ngay trên từng phiên để điều chỉnh điểm theo đúng trải nghiệm của mình.
 
 ### 3. Cách đánh giá "Hiệu quả Skill"
-- **Gắn thẻ tự động:** Plugin tự nhận biết Skill được dùng qua slash command (`/ten-skill`), từ khóa tên skill hoặc đường dẫn đọc file `SKILL.md` (hỗ trợ cả `Claude Code` và lịch sử phiên `Antigravity`). Bạn cũng có thể gắn/sửa thủ công ngay trong chi tiết từng phiên.
+- **Gắn thẻ tự động:** Plugin tự nhận biết Skill được dùng qua slash command (`/ten-skill`), từ khóa tên skill hoặc đường dẫn đọc file `SKILL.md` (hỗ trợ cả `Claude Code` và lịch sử phiên `Antigravity`).
 - **So sánh đối chứng (Có Skill vs Không Skill):**
   - Chỉ tính so sánh trên các phiên có bằng chứng thực tế; các phiên lịch sử chưa kiểm chứng không được phép làm lệch điểm Skill.
   - Cần tối thiểu **2 phiên đã kiểm chứng** dùng cùng một Skill trước khi kết luận:

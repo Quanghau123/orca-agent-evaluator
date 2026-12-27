@@ -23,6 +23,7 @@ import {
   Table,
   Tabs,
   Text,
+  type KeyValueItem,
   type PanelSetup
 } from 'orca'
 import {
@@ -30,9 +31,11 @@ import {
   TASK_TYPE_LABELS,
   type DeepEvalConfigStatus,
   type DeepEvalProvider,
+  type EvalOutcome,
   type EvalSnapshot,
   type EvaluatedRun,
   type TaskType,
+  type TestSignal,
   type UserVote
 } from './protocol'
 
@@ -93,6 +96,150 @@ function confidenceBadge(run: EvaluatedRun): {
     return { label: 'Kiểm chứng một phần', tone: 'warning' }
   }
   return { label: 'Chưa kiểm chứng', tone: 'neutral' }
+}
+
+function formatOutcomeLabel(outcome: EvalOutcome): string {
+  switch (outcome) {
+    case 'success':
+      return 'Hoàn thành'
+    case 'failure':
+      return 'Thất bại'
+    case 'cancellation':
+      return 'Bị hủy giữa chừng'
+    case 'interruption':
+      return 'Bị dừng giữa chừng'
+    case 'unconfirmed':
+      return 'Đồng bộ lịch sử'
+    default:
+      return 'Chưa rõ'
+  }
+}
+
+function formatTestSignalLabel(signal: TestSignal): string {
+  if (signal === 'pass') return 'Test đạt'
+  if (signal === 'fail') return 'Test lỗi'
+  return 'Chưa có log test'
+}
+
+function formatVoteLabel(vote: UserVote): string {
+  if (vote === 'up') return '+0.5★ (Tốt)'
+  if (vote === 'down') return '-0.8★ (Chưa ổn)'
+  return 'Chưa đánh giá'
+}
+
+function buildDeepEvalAdjustments(run: EvaluatedRun): string {
+  const parts: string[] = []
+  if (run.testSignal === 'pass') parts.push('+0.2★ (Test đạt)')
+  if (run.testSignal === 'fail') parts.push('-0.8★ (Test lỗi)')
+  if (!run.firstPass && run.reworkCount > 0) {
+    parts.push(`-${Math.min(1.0, run.reworkCount * 0.4).toFixed(1)}★ (Sửa lại ${run.reworkCount} lần)`)
+  }
+  if (run.loopCount > 0) {
+    parts.push(`-${Math.min(0.6, run.loopCount * 0.2).toFixed(1)}★ (Lặp lệnh ${run.loopCount} lần)`)
+  }
+  return parts.length > 0 ? parts.join(' · ') : 'Không cộng/trừ thêm'
+}
+
+function renderScoreDetails(run: EvaluatedRun) {
+  const level = run.confidence ?? 'unverified'
+  const diffSummary = `+${run.diffInsertions}/-${run.diffDeletions} (${run.diffFiles} files)`
+
+  if (run.deepEval) {
+    const items: KeyValueItem[] = [
+      {
+        label: 'Điểm gốc DeepEval',
+        value: `${run.deepEval.stars.toFixed(1)}★ (${run.deepEval.metric})`
+      },
+      { label: 'Điều chỉnh kỹ thuật', value: buildDeepEvalAdjustments(run) },
+      { label: 'Đánh giá của bạn', value: formatVoteLabel(run.userVote) },
+      {
+        label: 'Điểm cuối cùng',
+        value: run.userVote
+          ? `${run.autoScore.toFixed(1)}★ → ${run.finalScore.toFixed(1)}★`
+          : `${run.finalScore.toFixed(1)}★`,
+        tone: scoreTone(run.finalScore)
+      },
+      { label: 'Code sửa', value: diffSummary }
+    ]
+    return <KeyValue label="Chi tiết lý do chấm điểm" items={items} />
+  }
+
+  if (level === 'unverified') {
+    const items: KeyValueItem[] = [
+      {
+        label: 'Lý do giữ 3.0★',
+        value: 'Chưa có log test, code sửa và chưa chấm DeepEval'
+      },
+      {
+        label: 'Trạng thái / Test',
+        value: `${formatOutcomeLabel(run.outcome)} · ${formatTestSignalLabel(run.testSignal)}`
+      },
+      { label: 'Code sửa', value: diffSummary },
+      { label: 'Đánh giá của bạn', value: formatVoteLabel(run.userVote) }
+    ]
+    return (
+      <Stack gap="xs">
+        <Text size="xs" muted>
+          Giữ mức trung tính 3.0★ để không làm lệch bảng xếp hạng. Bấm "Chấm DeepEval" hoặc
+          "Tốt / Chưa ổn" ở trên để chấm chính thức.
+        </Text>
+        <KeyValue label="Chi tiết lý do chấm điểm" items={items} />
+      </Stack>
+    )
+  }
+
+  const b = run.breakdown
+  const items: KeyValueItem[] = b
+    ? [
+        {
+          label: 'Kết quả & Test',
+          value: `${b.outcomePts}/40 đ (${formatOutcomeLabel(run.outcome)}, ${formatTestSignalLabel(run.testSignal)})`
+        },
+        {
+          label: 'Gọn gàng (1-Pass)',
+          value: `${b.cleanlinessPts}/25 đ (${run.firstPass ? 'Đúng lượt đầu' : `Sửa lại ${run.reworkCount} lần`}${run.loopCount > 0 ? `, lặp ${run.loopCount} lần` : ''})`
+        },
+        {
+          label: 'Hiệu suất Token',
+          value: `${b.tokenPts}/20 đ (${formatTokens(run.totalTokens)} tok · ${diffSummary})`
+        },
+        {
+          label: 'Tốc độ & Trôi chảy',
+          value: `${b.speedPts}/15 đ (${formatDuration(run.durationMs)}${run.blockedCount > 0 ? ` · kẹt ${run.blockedCount} lần` : ''})`
+        },
+        {
+          label: 'Quy đổi tự động',
+          value: `${b.total100}/100 đ → ${run.autoScore.toFixed(1)}★${level === 'partial' && run.autoScore >= 4.2 ? ' (trần 4.2★ do chưa có test/DeepEval)' : ''}`
+        },
+        {
+          label: 'Điểm cuối cùng',
+          value: `${run.finalScore.toFixed(1)}★ (${formatVoteLabel(run.userVote)})`,
+          tone: scoreTone(run.finalScore)
+        }
+      ]
+    : [
+        {
+          label: 'Trạng thái / Test',
+          value: `${formatOutcomeLabel(run.outcome)} · ${formatTestSignalLabel(run.testSignal)}`
+        },
+        { label: 'Code sửa', value: diffSummary },
+        {
+          label: 'Điểm cuối cùng',
+          value: `${run.finalScore.toFixed(1)}★ (${formatVoteLabel(run.userVote)})`,
+          tone: scoreTone(run.finalScore)
+        }
+      ]
+
+  return (
+    <Stack gap="xs">
+      <KeyValue label="Chi tiết lý do chấm điểm" items={items} />
+      {run.reasons.length > 0 && (
+        <Text size="xs" muted>
+          Ghi chú: {run.reasons.join(' · ')}
+        </Text>
+      )}
+    </Stack>
+  )
 }
 
 async function runAction(action: () => Promise<EvalSnapshot>): Promise<void> {
@@ -505,57 +652,44 @@ function renderRunCard(run: EvaluatedRun, busy: boolean, deepEvalReady: boolean)
         )}
 
         <Collapsible title="Xem lý do chấm điểm & Chỉnh sửa">
-          <Stack gap="xs">
-            <Text size="xs">{run.reasons.join(' · ') || 'Chưa có nhận xét chi tiết.'}</Text>
-            <Text size="xs" muted>
-              Workspace: {run.workspaceName} · Code sửa: +{run.diffInsertions}/-
-              {run.diffDeletions} ({run.diffFiles} files)
-            </Text>
-            <Input
-              label="Gắn / sửa Skills (cách nhau dấu phẩy, nhấn Enter)"
-              placeholder="Ví dụ: aiagent-flow, aiagent-test-crafting"
-              defaultValue={run.skillsUsed.join(', ')}
-              disabled={busy}
-              onSubmit={(raw) => {
-                const skills = raw
-                  .split(',')
-                  .map((s) => s.trim())
-                  .filter(Boolean)
-                void runAction(() =>
-                  plugin.request('eval.setRunSkills', { runId: run.id, skills })
-                )
-              }}
-            />
-            <Row justify="between" align="center" gap="xs" wrap>
-              <Select
-                label="Đổi loại việc"
-                value={run.taskType}
-                options={ALL_TASK_TYPES.map((t) => ({
-                  value: t,
-                  label: TASK_TYPE_LABELS[t]
-                }))}
-                disabled={busy}
-                onChange={(val) => {
-                  void runAction(() =>
-                    plugin.request('eval.overrideTaskType', {
-                      runId: run.id,
-                      taskType: val as TaskType
-                    })
-                  )
-                }}
-              />
-              <Button
-                size="xs"
-                variant="ghost"
-                tone="danger"
-                disabled={busy}
-                onPress={() => {
-                  void runAction(() => plugin.request('eval.deleteRun', { runId: run.id }))
-                }}
-              >
-                Xóa
-              </Button>
-            </Row>
+          <Stack gap="sm">
+            {renderScoreDetails(run)}
+            <Separator />
+            <Stack gap="xs">
+              <Text size="xs" weight="semibold">
+                Chỉnh sửa phiên chạy
+              </Text>
+              <Row justify="between" align="center" gap="xs" wrap>
+                <Select
+                  label="Đổi loại việc"
+                  value={run.taskType}
+                  options={ALL_TASK_TYPES.map((t) => ({
+                    value: t,
+                    label: TASK_TYPE_LABELS[t]
+                  }))}
+                  disabled={busy}
+                  onChange={(val) => {
+                    void runAction(() =>
+                      plugin.request('eval.overrideTaskType', {
+                        runId: run.id,
+                        taskType: val as TaskType
+                      })
+                    )
+                  }}
+                />
+                <Button
+                  size="xs"
+                  variant="ghost"
+                  tone="danger"
+                  disabled={busy}
+                  onPress={() => {
+                    void runAction(() => plugin.request('eval.deleteRun', { runId: run.id }))
+                  }}
+                >
+                  Xóa phiên
+                </Button>
+              </Row>
+            </Stack>
           </Stack>
         </Collapsible>
       </Stack>
