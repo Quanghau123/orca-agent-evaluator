@@ -231,18 +231,36 @@ export async function detectDeepEvalEnvironment(): Promise<DeepEvalEnvProbe> {
 }
 
 function unwrapCarryOverFull(text: string): string {
+  let body = text.replace(/<\/?USER_REQUEST>/gi, '').trim()
+  const taskMarkerIdx = body.lastIndexOf('=== TASK ===')
+  if (taskMarkerIdx >= 0) {
+    body = body.slice(taskMarkerIdx + '=== TASK ==='.length).trim()
+  }
   const markers = [
     'Respond to the user’s message below.]',
     "Respond to the user's message below.]"
   ]
   let idx = -1
   for (const m of markers) {
-    const pos = text.lastIndexOf(m)
+    const pos = body.lastIndexOf(m)
     if (pos >= 0) {
       idx = Math.max(idx, pos + m.length)
     }
   }
-  return (idx >= 0 ? text.slice(idx) : text).trim()
+  return (idx >= 0 ? body.slice(idx) : body).trim()
+}
+
+function unquoteArgString(raw: string): string {
+  const trimmed = raw.trim()
+  if (trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')) {
+    try {
+      const parsed = JSON.parse(trimmed)
+      if (typeof parsed === 'string') return parsed.trim()
+    } catch {
+      return trimmed.slice(1, -1).trim()
+    }
+  }
+  return trimmed
 }
 
 function isBoilerplateUserMessage(text: string): boolean {
@@ -270,15 +288,15 @@ function summarizeToolArgs(input: unknown): string {
     const rec = input as Record<string, unknown>
     const cmd = rec.CommandLine ?? rec.command ?? rec.cmd
     if (typeof cmd === 'string' && cmd.trim()) {
-      return `$ ${cmd.trim().slice(0, 240)}`
+      return `$ ${unquoteArgString(cmd).slice(0, 240)}`
     }
     const path = rec.Path ?? rec.path ?? rec.file_path ?? rec.TargetFile
     if (typeof path === 'string' && path.trim()) {
-      return `path=${path.trim().slice(0, 180)}`
+      return `path=${unquoteArgString(path).slice(0, 180)}`
     }
     const query = rec.query ?? rec.Query ?? rec.pattern
     if (typeof query === 'string' && query.trim()) {
-      return `query=${query.trim().slice(0, 140)}`
+      return `query=${unquoteArgString(query).slice(0, 140)}`
     }
     try {
       const compact = JSON.stringify(rec)
@@ -400,6 +418,8 @@ export function extractEvidenceFromTranscript(rawJsonl: string): TranscriptEvide
       const entry = JSON.parse(line) as {
         role?: string
         type?: string
+        status?: string
+        exit_code?: number
         text?: string
         content?: unknown
         tool?: string
@@ -410,6 +430,7 @@ export function extractEvidenceFromTranscript(rawJsonl: string): TranscriptEvide
         result?: unknown
         error?: unknown
         is_error?: boolean
+        tool_calls?: { name?: string; args?: unknown; arguments?: unknown; input?: unknown }[]
         message?: { role?: string; content?: unknown }
         payload?: {
           type?: string
@@ -420,6 +441,37 @@ export function extractEvidenceFromTranscript(rawJsonl: string): TranscriptEvide
           input?: unknown
           output?: unknown
         }
+      }
+
+      // 0. Antigravity structured transcript format (`USER_INPUT`, `PLANNER_RESPONSE`, `GENERIC`, `SYSTEM_MESSAGE`)
+      if (entry.type === 'SYSTEM_MESSAGE') {
+        continue
+      }
+      if (entry.type === 'USER_INPUT') {
+        if (typeof entry.content === 'string') recordUserText(entry.content)
+        continue
+      }
+      if (entry.type === 'PLANNER_RESPONSE') {
+        if (Array.isArray(entry.tool_calls)) {
+          for (const tc of entry.tool_calls) {
+            if (!tc || typeof tc !== 'object') continue
+            recordToolCall(String(tc.name ?? 'tool'), tc.args ?? tc.arguments ?? tc.input)
+          }
+        }
+        if (typeof entry.content === 'string' && entry.content.trim()) {
+          recordAssistantText(entry.content)
+        }
+        continue
+      }
+      if (entry.type === 'GENERIC') {
+        const isErr =
+          (typeof entry.exit_code === 'number' && entry.exit_code !== 0) ||
+          entry.status === 'ERROR' ||
+          entry.status === 'FAILED'
+        if (typeof entry.content === 'string' && entry.content.trim()) {
+          recordToolResult(entry.content, isErr)
+        }
+        continue
       }
 
       // 1. Codex rollout format (`response_item`)

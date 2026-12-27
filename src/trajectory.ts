@@ -45,6 +45,7 @@ const SHELL_TOOL_NAMES = new Set([
   'run_command',
   'bash',
   'shell',
+  'exec',
   'exec_command',
   'terminal',
   'command',
@@ -57,6 +58,19 @@ const VERIFY_CMD_PATTERN =
 
 const TOOL_ERROR_PATTERN =
   /(?:\berror\s+TS\d{4}:|\berror\s+CS\d{4}:|\berror\[E\d{4}\]:|\bERR_ASSERTION\b|\bTraceback\s+\(most\s+recent|\bCommand\s+exited\s+with\s+code\s+[1-9]|\bExit\s+code:\s*[1-9]|\bSyntaxError:|\bTypeError:|\bReferenceError:|\bAssertionError\b|ℹ\s+fail\s+[1-9]\d*|\bBuild\s+FAILED\.|\bFAILED\b)/i
+
+function unquoteJsonString(raw: string): string {
+  const trimmed = raw.trim()
+  if (trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')) {
+    try {
+      const parsed = JSON.parse(trimmed)
+      if (typeof parsed === 'string') return parsed.trim()
+    } catch {
+      return trimmed.slice(1, -1).trim()
+    }
+  }
+  return trimmed
+}
 
 function extractTargetPath(input: unknown): string | null {
   if (typeof input === 'string') {
@@ -74,7 +88,8 @@ function extractTargetPath(input: unknown): string | null {
   const rec = input as Record<string, unknown>
   const raw = rec.Path ?? rec.path ?? rec.file_path ?? rec.TargetFile ?? rec.target_file
   if (typeof raw !== 'string' || !raw.trim()) return null
-  return raw.trim().replace(/\\/g, '/').toLowerCase()
+  const clean = unquoteJsonString(raw)
+  return clean ? clean.replace(/\\/g, '/').toLowerCase() : null
 }
 
 function extractCommandString(input: unknown): string | null {
@@ -92,7 +107,9 @@ function extractCommandString(input: unknown): string | null {
   if (typeof input !== 'object' || input === null || Array.isArray(input)) return null
   const rec = input as Record<string, unknown>
   const raw = rec.CommandLine ?? rec.command ?? rec.cmd
-  return typeof raw === 'string' && raw.trim() ? raw.trim() : null
+  if (typeof raw !== 'string' || !raw.trim()) return null
+  const clean = unquoteJsonString(raw)
+  return clean || null
 }
 
 function stringifyOutput(output: unknown): string {
@@ -333,21 +350,27 @@ export function analyzeTrajectory(events: readonly ToolEvent[]): TrajectorySumma
  */
 export function extractTrajectoryFromTranscript(rawJsonl: string): TrajectorySummary {
   const events: ToolEvent[] = []
-  let pendingCall: { tool: string; input?: unknown; ts: number } | null = null
+  const pendingCalls: { tool: string; input?: unknown; ts: number }[] = []
   let stepTs = 0
 
-  const flushPending = (output?: unknown, isError?: boolean) => {
-    if (!pendingCall) return
+  const flushOne = (output?: unknown, isError?: boolean) => {
+    const call = pendingCalls.shift()
+    if (!call) return
     events.push(
       classifyToolEvent({
-        tool: pendingCall.tool,
-        input: pendingCall.input,
+        tool: call.tool,
+        input: call.input,
         output,
         isError,
-        ts: pendingCall.ts
+        ts: call.ts
       })
     )
-    pendingCall = null
+  }
+
+  const flushAll = () => {
+    while (pendingCalls.length > 0) {
+      flushOne()
+    }
   }
 
   for (const rawLine of rawJsonl.split(/\r?\n/)) {
@@ -356,6 +379,8 @@ export function extractTrajectoryFromTranscript(rawJsonl: string): TrajectorySum
     try {
       const entry = JSON.parse(rawLine) as {
         type?: string
+        status?: string
+        exit_code?: number
         tool?: string
         name?: string
         input?: unknown
@@ -365,6 +390,7 @@ export function extractTrajectoryFromTranscript(rawJsonl: string): TrajectorySum
         error?: unknown
         is_error?: boolean
         content?: unknown
+        tool_calls?: { name?: string; args?: unknown; arguments?: unknown; input?: unknown }[]
         message?: { content?: unknown }
         payload?: {
           type?: string
@@ -376,16 +402,43 @@ export function extractTrajectoryFromTranscript(rawJsonl: string): TrajectorySum
         }
       }
 
+      // Antigravity structured transcript entries (`PLANNER_RESPONSE`, `GENERIC`, `USER_INPUT`, `SYSTEM_MESSAGE`)
+      if (entry.type === 'USER_INPUT' || entry.type === 'SYSTEM_MESSAGE') {
+        continue
+      }
+      if (entry.type === 'PLANNER_RESPONSE') {
+        flushAll()
+        if (Array.isArray(entry.tool_calls)) {
+          for (const tc of entry.tool_calls) {
+            if (!tc || typeof tc !== 'object') continue
+            pendingCalls.push({
+              tool: String(tc.name ?? 'tool'),
+              input: tc.args ?? tc.arguments ?? tc.input,
+              ts: stepTs
+            })
+          }
+        }
+        continue
+      }
+      if (entry.type === 'GENERIC') {
+        const isErr =
+          (typeof entry.exit_code === 'number' && entry.exit_code !== 0) ||
+          entry.status === 'ERROR' ||
+          entry.status === 'FAILED'
+        flushOne(entry.content, isErr)
+        continue
+      }
+
       // Codex rollout entries
       if (entry.type === 'response_item' && entry.payload) {
         const p = entry.payload
         if (p.type === 'function_call' || p.type === 'custom_tool_call') {
-          flushPending()
-          pendingCall = { tool: String(p.name ?? 'tool'), input: p.arguments ?? p.input, ts: stepTs }
+          flushAll()
+          pendingCalls.push({ tool: String(p.name ?? 'tool'), input: p.arguments ?? p.input, ts: stepTs })
           continue
         }
         if (p.type === 'function_call_output' || p.type === 'custom_tool_call_output') {
-          flushPending(p.output, false)
+          flushOne(p.output, false)
           continue
         }
       }
@@ -410,22 +463,21 @@ export function extractTrajectoryFromTranscript(rawJsonl: string): TrajectorySum
             is_error?: unknown
           }
           if (block.type === 'tool_use' || block.type === 'function_call') {
-            flushPending()
-            pendingCall = {
+            pendingCalls.push({
               tool: String(block.name ?? 'tool'),
               input: block.input ?? block.arguments,
               ts: stepTs
-            }
+            })
           } else if (block.type === 'tool_result' || block.type === 'function_call_output') {
-            flushPending(block.content ?? block.output, Boolean(block.is_error))
+            flushOne(block.content ?? block.output, Boolean(block.is_error))
           }
         }
         continue
       }
 
-      // Antigravity flat tool entries
+      // Antigravity flat tool entries (legacy / custom)
       if (entry.tool || entry.name) {
-        flushPending()
+        flushAll()
         const hasImmediateResult =
           entry.output !== undefined || entry.result !== undefined || entry.error !== undefined
         if (hasImmediateResult) {
@@ -439,24 +491,24 @@ export function extractTrajectoryFromTranscript(rawJsonl: string): TrajectorySum
             })
           )
         } else {
-          pendingCall = {
+          pendingCalls.push({
             tool: String(entry.tool ?? entry.name),
             input: entry.input ?? entry.arguments,
             ts: stepTs
-          }
+          })
         }
       } else if (
         entry.output !== undefined ||
         entry.result !== undefined ||
         entry.error !== undefined
       ) {
-        flushPending(entry.error ?? entry.output ?? entry.result, Boolean(entry.is_error || entry.error))
+        flushOne(entry.error ?? entry.output ?? entry.result, Boolean(entry.is_error || entry.error))
       }
     } catch {
       // Skip malformed line.
     }
   }
 
-  flushPending()
+  flushAll()
   return analyzeTrajectory(events)
 }

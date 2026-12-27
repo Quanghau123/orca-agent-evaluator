@@ -11,6 +11,7 @@ import {
   detectVerificationSignals,
   extractCommandLogsFromLines,
   extractSkillsFromText,
+  extractSkillsFromTranscript,
   isLikelyReworkPrompt
 } from './classifier'
 import {
@@ -29,7 +30,12 @@ import {
   parseGitShortStat
 } from './git'
 import type { CalibrationCase, DeepEvalResult, EvaluatedRun } from './protocol'
-import { applyUserVote, computeAutoScore, computeWorkspaceTokenMedians } from './scoring'
+import {
+  applyUserVote,
+  buildEvalSnapshot,
+  computeAutoScore,
+  computeWorkspaceTokenMedians
+} from './scoring'
 import { analyzeTrajectory, classifyToolEvent, extractTrajectoryFromTranscript } from './trajectory'
 import { createWorker } from './worker'
 
@@ -1092,4 +1098,160 @@ test('P3.1: Calibration store extracts divergence cases, injects few-shot exampl
   assert.ok(capturedExamples && capturedExamples.length >= 1)
   assert.equal(capturedExamples.some((c) => c.runId === 'cal_run_0'), false)
   await worker.deactivate()
+})
+
+test('Empirical regression guards: Antigravity schema, Codex developer-skill filtering, hollow-run leaderboard impact, and test-first patch priority', () => {
+  // 1. Real Antigravity transcript schema (USER_INPUT, PLANNER_RESPONSE tool_calls, GENERIC exit_code, SYSTEM_MESSAGE)
+  const agyJsonl = [
+    JSON.stringify({
+      type: 'USER_INPUT',
+      content: '<USER_REQUEST>\nFix null check in auth.ts and run tests\n</USER_REQUEST>'
+    }),
+    JSON.stringify({
+      type: 'SYSTEM_MESSAGE',
+      content: 'Available skills: C:\\skills\\fake-system-skill\\SKILL.md'
+    }),
+    JSON.stringify({
+      type: 'PLANNER_RESPONSE',
+      tool_calls: [
+        { name: 'read_file', args: { Path: '"C:\\\\repo\\\\src\\\\auth.ts"' } },
+        { name: 'edit_file', args: { Path: '"C:\\\\repo\\\\src\\\\auth.ts"' } }
+      ]
+    }),
+    JSON.stringify({ type: 'GENERIC', status: 'DONE', content: 'export function verify() {}' }),
+    JSON.stringify({ type: 'GENERIC', status: 'DONE', content: 'Made 1 replacement' }),
+    JSON.stringify({
+      type: 'PLANNER_RESPONSE',
+      tool_calls: [{ name: 'run_command', args: { CommandLine: '"npm test"' } }]
+    }),
+    JSON.stringify({
+      type: 'GENERIC',
+      status: 'DONE',
+      exit_code: 1,
+      content: 'Command exited with code 1.\nAssertionError: expected false to equal true'
+    }),
+    JSON.stringify({
+      type: 'PLANNER_RESPONSE',
+      content: 'Đã sửa auth.ts nhưng test vẫn báo AssertionError.'
+    })
+  ].join('\n')
+
+  const agyEv = extractEvidenceFromTranscript(agyJsonl)
+  assert.equal(agyEv.originalPrompt, 'Fix null check in auth.ts and run tests')
+  assert.ok(agyEv.finalOutput.includes('AssertionError'))
+  assert.ok(agyEv.commandLogs.includes('$ npm test'))
+  assert.equal(agyEv.conversationExcerpt.trimStart().startsWith('{'), false)
+  assert.deepEqual(agyEv.detectedSkills, [])
+
+  const agyTraj = extractTrajectoryFromTranscript(agyJsonl)
+  assert.equal(agyTraj.totalToolCalls, 3)
+  assert.equal(agyTraj.successfulToolCalls, 2)
+  assert.equal(agyTraj.failedToolCalls, 1)
+  assert.equal(agyTraj.editedWithoutReadCount, 0)
+  assert.equal(agyTraj.editedAfterLastVerify, false)
+
+  // 2. Codex developer system prompt skills must NOT pollute detectedSkills
+  const codexWithDevSkills = [
+    JSON.stringify({
+      type: 'response_item',
+      payload: {
+        type: 'message',
+        role: 'developer',
+        content: [{ type: 'input_text', text: 'Catalog: /home/skills/pdf/SKILL.md /home/skills/desktop-review/SKILL.md' }]
+      }
+    }),
+    JSON.stringify({
+      type: 'response_item',
+      payload: {
+        type: 'message',
+        role: 'user',
+        content: [{ type: 'input_text', text: 'Read C:\\skills\\aiagent-test-crafting\\SKILL.md please' }]
+      }
+    })
+  ].join('\n')
+  assert.deepEqual(extractSkillsFromTranscript(codexWithDevSkills), ['aiagent-test-crafting'])
+
+  // 3. Live hollow 0-diff code runs (2.8★) count toward agent leaderboard average (confidence='partial')
+  const hollow = computeAutoScore({
+    outcome: 'success',
+    firstPass: true,
+    reworkCount: 0,
+    blockedCount: 0,
+    loopCount: 0,
+    durationMs: 60_000,
+    totalTokens: 10_000,
+    diffFiles: 0,
+    diffInsertions: 0,
+    diffDeletions: 0,
+    testSignal: 'unknown',
+    buildSignal: 'unknown',
+    taskType: 'bugfix',
+    taskMode: 'code'
+  })
+  assert.equal(hollow.score, 2.8)
+  assert.equal(hollow.confidence, 'partial')
+
+  const goodRun: EvaluatedRun = {
+    id: 'good_lb',
+    sessionId: null,
+    terminalId: 't1',
+    agent: 'codex',
+    workspaceId: null,
+    workspaceName: 'Repo',
+    title: 'Real fix',
+    taskType: 'bugfix',
+    taskMode: 'code',
+    skillsUsed: [],
+    outcome: 'success',
+    firstPass: true,
+    reworkCount: 0,
+    blockedCount: 0,
+    toolCallCount: 4,
+    loopCount: 0,
+    durationMs: 60_000,
+    totalTokens: 15_000,
+    diffFiles: 2,
+    diffInsertions: 30,
+    diffDeletions: 5,
+    testSignal: 'pass',
+    buildSignal: 'pass',
+    autoScore: 4.9,
+    finalScore: 4.9,
+    confidence: 'verified',
+    userVote: null,
+    reasons: [],
+    startedAt: 1,
+    finishedAt: 100
+  }
+  const hollowRun: EvaluatedRun = {
+    ...goodRun,
+    id: 'hollow_lb',
+    title: 'Hollow fix',
+    diffFiles: 0,
+    diffInsertions: 0,
+    diffDeletions: 0,
+    testSignal: 'unknown',
+    buildSignal: 'unknown',
+    autoScore: hollow.score,
+    finalScore: hollow.score,
+    confidence: hollow.confidence,
+    ceilingApplied: hollow.ceilingApplied,
+    finishedAt: 200
+  }
+  const snap = buildEvalSnapshot([goodRun, hollowRun], { lastSyncedAt: null, lastNotice: null })
+  assert.ok((snap.matrix[0]?.overallStars ?? 5) < 4.0)
+
+  // 4. Test files sort ahead of source files in patch excerpt so test.skip isn't hidden past 6000 chars
+  const bigSrc =
+    'diff --git a/src/big.ts b/src/big.ts\n+++ b/src/big.ts\n' +
+    '+const filler = "0123456789abcdefghijklmnopqrstuvwxyz0123456789"\n'.repeat(150)
+  const lateTest =
+    'diff --git a/src/z_late.test.ts b/src/z_late.test.ts\n+++ b/src/z_late.test.ts\n+test.skip("hidden", () => {})'
+  const excerpt = buildBoundedPatchExcerpt(`${bigSrc}\n${lateTest}`, [], 6000)
+  const flags = detectAntiTamperSignals(
+    excerpt,
+    [{ path: 'src/big.ts' }, { path: 'src/z_late.test.ts' }],
+    'feature'
+  )
+  assert.ok(flags.some((f) => f.code === 'test_skipped'))
 })

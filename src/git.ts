@@ -47,12 +47,15 @@ function isNoisyPatchPath(filePath: string): boolean {
   return IGNORED_PATCH_PATH_PATTERNS.some((re) => re.test(norm))
 }
 
-function isPriorityCodeOrTestPath(filePath: string): boolean {
+function getPatchPathPriority(filePath: string): number {
   const norm = filePath.replace(/\\/g, '/').toLowerCase()
-  return (
-    /(?:\.test\.|\.spec\.|tests?\/|__tests__\/)/.test(norm) ||
-    /\.(?:ts|tsx|js|jsx|py|cs|go|rs|java|kt|rb|php|vue|svelte)$/.test(norm)
-  )
+  if (/(?:\.test\.|\.spec\.|tests?\/|__tests__\/|_test\.go$|tests?\.cs$|tests?\.java$|test_[^/]+\.py$)/.test(norm)) {
+    return 0
+  }
+  if (/\.(?:ts|tsx|js|jsx|py|cs|go|rs|java|kt|rb|php|vue|svelte)$/.test(norm)) {
+    return 1
+  }
+  return 2
 }
 
 function runGit(cwd: string, args: readonly string[], timeout = 3000): Promise<string | null> {
@@ -204,7 +207,7 @@ export function buildBoundedPatchExcerpt(
       sections.push({
         path: filePath,
         text: chunk.trimEnd(),
-        priority: filePath && isPriorityCodeOrTestPath(filePath) ? 0 : 1
+        priority: filePath ? getPatchPathPriority(filePath) : 2
       })
     }
   }
@@ -217,7 +220,7 @@ export function buildBoundedPatchExcerpt(
     sections.push({
       path: filePath,
       text: snippet.trimEnd(),
-      priority: filePath && isPriorityCodeOrTestPath(filePath) ? 0 : 1
+      priority: filePath ? getPatchPathPriority(filePath) : 2
     })
   }
 
@@ -552,18 +555,23 @@ export function readSkillsFromLocalSessionTranscript(sessionId: string): string[
 }
 
 function unwrapCarryOverPrompt(text: string): string {
+  let body = text.replace(/<\/?USER_REQUEST>/gi, '').trim()
+  const taskMarkerIdx = body.lastIndexOf('=== TASK ===')
+  if (taskMarkerIdx >= 0) {
+    body = body.slice(taskMarkerIdx + '=== TASK ==='.length).trim()
+  }
   const markers = [
     'Respond to the user’s message below.]',
     "Respond to the user's message below.]"
   ]
   let idx = -1
   for (const m of markers) {
-    const pos = text.lastIndexOf(m)
+    const pos = body.lastIndexOf(m)
     if (pos >= 0) {
       idx = Math.max(idx, pos + m.length)
     }
   }
-  const clean = (idx >= 0 ? text.slice(idx) : text).replace(/\s+/g, ' ').trim()
+  const clean = (idx >= 0 ? body.slice(idx) : body).replace(/\s+/g, ' ').trim()
   if (!clean) return ''
   return clean.length > 72 ? `${clean.slice(0, 69)}...` : clean
 }
@@ -576,13 +584,15 @@ function readAntigravityRealTitle(sessionId: string): string | null {
     for (const line of raw.split(/\r?\n/)) {
       if (!line.trim()) continue
       const entry = JSON.parse(line) as {
+        type?: string
         role?: string
         text?: string
         content?: string
         message?: { role?: string; content?: unknown }
       }
+      const isAgyUser = entry.type === 'USER_INPUT'
       const role = entry.role ?? entry.message?.role ?? ''
-      if (role !== 'user') continue
+      if (!isAgyUser && role !== 'user') continue
       const text =
         typeof entry.text === 'string'
           ? entry.text
