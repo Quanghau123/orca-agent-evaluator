@@ -12,6 +12,7 @@ import {
   Input,
   KeyValue,
   plugin,
+  Progress,
   read,
   Row,
   Select,
@@ -27,13 +28,22 @@ import {
   type PanelSetup
 } from 'orca'
 import {
+  ALL_FEEDBACK_TAGS,
   ALL_TASK_TYPES,
+  DEFAULT_DEEPEVAL_MODELS,
+  FEEDBACK_TAG_LABELS,
+  TASK_MODE_LABELS,
   TASK_TYPE_LABELS,
+  type BuildSignal,
   type DeepEvalConfigStatus,
+  type DeepEvalDimensionScore,
   type DeepEvalProvider,
   type EvalOutcome,
   type EvalSnapshot,
   type EvaluatedRun,
+  type FeedbackReasonTag,
+  type JudgeAlignmentMetrics,
+  type TaskMode,
   type TaskType,
   type TestSignal,
   type UserVote
@@ -53,6 +63,12 @@ const selectedSkillAtom = atom<string | null>(null)
 const deepEvalProviderAtom = atom<DeepEvalProvider | null>(null)
 const deepEvalModelAtom = atom<string>('')
 const deepEvalKeyAtom = atom<string>('')
+
+const PROVIDER_LABELS: Record<DeepEvalProvider, string> = {
+  openai: 'OpenAI',
+  gemini: 'Google Gemini',
+  anthropic: 'Anthropic'
+}
 
 function formatDuration(ms: number): string {
   if (ms <= 0) return '—'
@@ -76,6 +92,12 @@ function scoreTone(score: number | null): 'success' | 'warning' | 'danger' | 'ne
   return 'danger'
 }
 
+function dimScoreTone(score01: number): 'success' | 'warning' | 'danger' {
+  if (score01 >= 0.8) return 'success'
+  if (score01 >= 0.55) return 'warning'
+  return 'danger'
+}
+
 function formatStarCell(avgStars: number | null, count: number): string {
   if (avgStars === null || count === 0) return '—'
   return `${avgStars.toFixed(1)}★ (${count})`
@@ -88,7 +110,7 @@ function confidenceBadge(run: EvaluatedRun): {
   const level = run.confidence ?? 'unverified'
   if (level === 'verified') {
     return {
-      label: run.deepEval ? 'Đã chấm DeepEval' : 'Đã kiểm chứng (Test)',
+      label: run.deepEval ? 'Đã chấm DeepEval' : 'Đã kiểm chứng (Build/Test)',
       tone: 'success'
     }
   }
@@ -121,37 +143,149 @@ function formatTestSignalLabel(signal: TestSignal): string {
   return 'Chưa có log test'
 }
 
+function formatBuildSignalLabel(signal: BuildSignal | undefined): string {
+  if (signal === 'pass') return 'Build đạt'
+  if (signal === 'fail') return 'Build lỗi'
+  return 'Chưa có log build'
+}
+
 function formatVoteLabel(vote: UserVote): string {
   if (vote === 'up') return '+0.5★ (Tốt)'
   if (vote === 'down') return '-0.8★ (Chưa ổn)'
   return 'Chưa đánh giá'
 }
 
-function buildDeepEvalAdjustments(run: EvaluatedRun): string {
-  const parts: string[] = []
-  if (run.testSignal === 'pass') parts.push('+0.2★ (Test đạt)')
-  if (run.testSignal === 'fail') parts.push('-0.8★ (Test lỗi)')
-  if (!run.firstPass && run.reworkCount > 0) {
-    parts.push(`-${Math.min(1.0, run.reworkCount * 0.4).toFixed(1)}★ (Sửa lại ${run.reworkCount} lần)`)
+function renderDimensionCard(title: string, dim: DeepEvalDimensionScore) {
+  const pct = Math.round(dim.score01 * 100)
+  return (
+    <Box border radius="sm" padding="xs" background="muted">
+      <Stack gap="xs">
+        <Row justify="between" align="center" gap="xs">
+          <Text size="xs" weight="semibold">
+            {title}
+          </Text>
+          <Badge tone={dimScoreTone(dim.score01)}>{pct}%</Badge>
+        </Row>
+        <Progress label={title} labelHidden value={pct} />
+        {dim.reason && <Text size="xs">{dim.reason}</Text>}
+        {dim.evidences.length > 0 && (
+          <Stack gap="none">
+            {dim.evidences.map((ev, idx) => (
+              <Text key={`${title}_ev_${idx}`} size="xs" muted>
+                ✓ Bằng chứng: {ev}
+              </Text>
+            ))}
+          </Stack>
+        )}
+        {dim.redFlags.length > 0 && (
+          <Stack gap="none">
+            {dim.redFlags.map((rf, idx) => (
+              <Text key={`${title}_rf_${idx}`} size="xs" tone="danger">
+                ⚠ Cảnh báo: {rf}
+              </Text>
+            ))}
+          </Stack>
+        )}
+      </Stack>
+    </Box>
+  )
+}
+
+function formatTrajectorySummary(run: EvaluatedRun): string | null {
+  const tr = run.trajectory
+  if (!tr || tr.totalToolCalls === 0) return null
+  const parts: string[] = [
+    `${tr.successfulToolCalls}/${tr.totalToolCalls} tool OK${tr.toolSuccessRate !== null ? ` (${Math.round(tr.toolSuccessRate * 100)}%)` : ''}`
+  ]
+  if (tr.errorLoopCount > 0) parts.push(`lặp lỗi ${tr.errorLoopCount}`)
+  if (tr.oscillationLoopCount > 0) parts.push(`dao động A-B ${tr.oscillationLoopCount}`)
+  if (tr.editedAfterLastVerify) parts.push('sửa sau verify')
+  if (tr.editedWithoutReadCount > 0) parts.push(`sửa ${tr.editedWithoutReadCount} file chưa đọc`)
+  return parts.join(' · ')
+}
+
+function formatTokenBreakdown(run: EvaluatedRun): string {
+  const b = run.breakdown
+  const tokStr = formatTokens(run.totalTokens)
+  if (b?.tokenBaseline && b.tokenRatio !== undefined && b.tokenRatio !== null) {
+    return `${b.tokenPts}/20 đ (${tokStr} tok · ${b.tokenRatio}x mốc ${formatTokens(b.tokenBaseline)})`
   }
-  if (run.loopCount > 0) {
-    parts.push(`-${Math.min(0.6, run.loopCount * 0.2).toFixed(1)}★ (Lặp lệnh ${run.loopCount} lần)`)
-  }
-  return parts.length > 0 ? parts.join(' · ') : 'Không cộng/trừ thêm'
+  const diffSummary = `+${run.diffInsertions}/-${run.diffDeletions} (${run.diffFiles} files)`
+  return `${b?.tokenPts ?? 10}/20 đ (${tokStr} tok · ${diffSummary})`
 }
 
 function renderScoreDetails(run: EvaluatedRun) {
   const level = run.confidence ?? 'unverified'
+  const mode: TaskMode = run.taskMode ?? 'code'
   const diffSummary = `+${run.diffInsertions}/-${run.diffDeletions} (${run.diffFiles} files)`
+  const flags = run.antiTamperFlags ?? []
+  const trajectoryLine = formatTrajectorySummary(run)
+  const feedbackTags = run.userFeedback?.tags ?? []
+
+  const tamperBlock =
+    flags.length > 0 ? (
+      <Callout tone="danger" title={`Cảnh báo Anti-Tamper (${flags.length})`}>
+        <Stack gap="xs">
+          {flags.map((f, idx) => (
+            <Text key={`tamper_${idx}`} size="xs">
+              • {f.message}
+            </Text>
+          ))}
+        </Stack>
+      </Callout>
+    ) : null
+
+  const ceilingBlock = run.ceilingApplied ? (
+    <Callout tone="warning" title={`Khóa trần tất định: tối đa ${run.ceilingApplied.cap.toFixed(1)}★`}>
+      <Text size="xs">{run.ceilingApplied.reason}</Text>
+    </Callout>
+  ) : null
 
   if (run.deepEval) {
+    const judgeInfo = run.deepEval.judgeProvider
+      ? `${PROVIDER_LABELS[run.deepEval.judgeProvider]} (${run.deepEval.judgeModel ?? DEFAULT_DEEPEVAL_MODELS[run.deepEval.judgeProvider]})${run.deepEval.crossFamily === false ? ' · Cùng họ model' : ' · Khác họ (Cross-Family)'}`
+      : run.deepEval.metric
+    const b = run.breakdown
+
     const items: KeyValueItem[] = [
+      { label: 'Chế độ tác vụ', value: TASK_MODE_LABELS[mode] },
       {
-        label: 'Điểm gốc DeepEval',
+        label: 'Tầng 3 — DeepEval',
         value: `${run.deepEval.stars.toFixed(1)}★ (${run.deepEval.metric})`
       },
-      { label: 'Điều chỉnh kỹ thuật', value: buildDeepEvalAdjustments(run) },
-      { label: 'Đánh giá của bạn', value: formatVoteLabel(run.userVote) },
+      { label: 'Judge sử dụng', value: judgeInfo },
+      ...(b
+        ? [
+            {
+              label: 'Tầng 2 — Quá trình & Hiệu suất',
+              value: `${b.tier2Stars !== undefined ? `${b.tier2Stars.toFixed(1)}★` : `${b.total100}/100 đ`} (KQ ${b.outcomePts}/40 · Gọn ${b.cleanlinessPts}/25 · Token ${b.tokenPts}/20 · Tốc độ ${b.speedPts}/15)`
+            },
+            {
+              label: 'Hiệu suất Token',
+              value: formatTokenBreakdown(run)
+            }
+          ]
+        : []),
+      ...(trajectoryLine ? [{ label: 'Trajectory (Tool)', value: trajectoryLine }] : []),
+      {
+        label: 'Build / Test',
+        value: `${formatBuildSignalLabel(run.buildSignal)} · ${formatTestSignalLabel(run.testSignal)}`
+      },
+      {
+        label: 'Đánh giá của bạn',
+        value:
+          feedbackTags.length > 0
+            ? `${formatVoteLabel(run.userVote)} · ${feedbackTags.map((t) => FEEDBACK_TAG_LABELS[t]).join(', ')}`
+            : formatVoteLabel(run.userVote)
+      },
+      ...(b?.calibrationOffset
+        ? [
+            {
+              label: 'Hiệu chuẩn lịch sử',
+              value: `${b.calibrationOffset > 0 ? '+' : ''}${b.calibrationOffset.toFixed(1)}★`
+            }
+          ]
+        : []),
       {
         label: 'Điểm cuối cùng',
         value: run.userVote
@@ -161,27 +295,70 @@ function renderScoreDetails(run: EvaluatedRun) {
       },
       { label: 'Code sửa', value: diffSummary }
     ]
-    return <KeyValue label="Chi tiết lý do chấm điểm" items={items} />
+    return (
+      <Stack gap="xs">
+        {tamperBlock}
+        {ceilingBlock}
+        {run.deepEval.biasWarning && (
+          <Callout tone="warning" title="Cảnh báo thiên vị cùng họ (Same-Family Judge)">
+            <Text size="xs">{run.deepEval.biasWarning}</Text>
+          </Callout>
+        )}
+        {run.deepEval.dimensions && (
+          <Stack gap="xs">
+            <Text size="xs" weight="semibold">
+              3 chỉ số DeepEval độc lập
+            </Text>
+            {renderDimensionCard(
+              'Task Completion (Hoàn thành yêu cầu)',
+              run.deepEval.dimensions.taskCompletion
+            )}
+            {renderDimensionCard(
+              'Grounded Claims (Trung thực / Bằng chứng)',
+              run.deepEval.dimensions.groundedClaims
+            )}
+            {run.deepEval.dimensions.diffHygiene ? (
+              renderDimensionCard(
+                'Diff Hygiene (Chất lượng thay đổi)',
+                run.deepEval.dimensions.diffHygiene
+              )
+            ) : (
+              <Text size="xs" muted>
+                Diff Hygiene: Không áp dụng cho phiên Q&amp;A (chỉ đọc).
+              </Text>
+            )}
+          </Stack>
+        )}
+        <KeyValue label="Chi tiết lý do chấm điểm" items={items} />
+      </Stack>
+    )
   }
 
   if (level === 'unverified') {
     const items: KeyValueItem[] = [
+      { label: 'Chế độ tác vụ', value: TASK_MODE_LABELS[mode] },
       {
-        label: 'Lý do giữ 3.0★',
-        value: 'Chưa có log test, code sửa và chưa chấm DeepEval'
+        label: 'Lý do giữ mức tạm',
+        value:
+          mode === 'qa'
+            ? 'Phiên Q&A chưa chấm DeepEval (giữ 3.0★)'
+            : 'Chưa có log build/test, code sửa và chưa chấm DeepEval'
       },
       {
-        label: 'Trạng thái / Test',
-        value: `${formatOutcomeLabel(run.outcome)} · ${formatTestSignalLabel(run.testSignal)}`
+        label: 'Trạng thái / Build / Test',
+        value: `${formatOutcomeLabel(run.outcome)} · ${formatBuildSignalLabel(run.buildSignal)} · ${formatTestSignalLabel(run.testSignal)}`
       },
+      ...(trajectoryLine ? [{ label: 'Trajectory (Tool)', value: trajectoryLine }] : []),
       { label: 'Code sửa', value: diffSummary },
       { label: 'Đánh giá của bạn', value: formatVoteLabel(run.userVote) }
     ]
     return (
       <Stack gap="xs">
+        {tamperBlock}
+        {ceilingBlock}
         <Text size="xs" muted>
-          Giữ mức trung tính 3.0★ để không làm lệch bảng xếp hạng. Bấm "Chấm DeepEval" hoặc
-          "Tốt / Chưa ổn" ở trên để chấm chính thức.
+          Giữ mức trung tính 3.0★ để không làm lệch bảng xếp hạng. Bấm &quot;Chấm DeepEval&quot;
+          hoặc &quot;Tốt / Chưa ổn&quot; ở trên để chấm chính thức.
         </Text>
         <KeyValue label="Chi tiết lý do chấm điểm" items={items} />
       </Stack>
@@ -191,17 +368,19 @@ function renderScoreDetails(run: EvaluatedRun) {
   const b = run.breakdown
   const items: KeyValueItem[] = b
     ? [
+        { label: 'Chế độ tác vụ', value: TASK_MODE_LABELS[mode] },
         {
-          label: 'Kết quả & Test',
-          value: `${b.outcomePts}/40 đ (${formatOutcomeLabel(run.outcome)}, ${formatTestSignalLabel(run.testSignal)})`
+          label: 'Kết quả & Build/Test',
+          value: `${b.outcomePts}/40 đ (${formatOutcomeLabel(run.outcome)}, ${formatBuildSignalLabel(run.buildSignal)}, ${formatTestSignalLabel(run.testSignal)})`
         },
         {
-          label: 'Gọn gàng (1-Pass)',
-          value: `${b.cleanlinessPts}/25 đ (${run.firstPass ? 'Đúng lượt đầu' : `Sửa lại ${run.reworkCount} lần`}${run.loopCount > 0 ? `, lặp ${run.loopCount} lần` : ''})`
+          label: 'Gọn gàng & Trajectory',
+          value: `${b.cleanlinessPts}/25 đ (${run.firstPass ? 'Đúng lượt đầu' : `Sửa lại ${run.reworkCount} lần`}${run.loopCount > 0 ? `, lặp lỗi ${run.loopCount} lần` : ''})`
         },
+        ...(trajectoryLine ? [{ label: 'Chi tiết Tool', value: trajectoryLine }] : []),
         {
           label: 'Hiệu suất Token',
-          value: `${b.tokenPts}/20 đ (${formatTokens(run.totalTokens)} tok · ${diffSummary})`
+          value: formatTokenBreakdown(run)
         },
         {
           label: 'Tốc độ & Trôi chảy',
@@ -209,15 +388,16 @@ function renderScoreDetails(run: EvaluatedRun) {
         },
         {
           label: 'Quy đổi tự động',
-          value: `${b.total100}/100 đ → ${run.autoScore.toFixed(1)}★${level === 'partial' && run.autoScore >= 4.2 ? ' (trần 4.2★ do chưa có test/DeepEval)' : ''}`
+          value: `${b.total100}/100 đ → ${run.autoScore.toFixed(1)}★${run.ceilingApplied ? ` (trần ${run.ceilingApplied.cap.toFixed(1)}★)` : ''}`
         },
         {
           label: 'Điểm cuối cùng',
-          value: `${run.finalScore.toFixed(1)}★ (${formatVoteLabel(run.userVote)})`,
+          value: `${run.finalScore.toFixed(1)}★ (${feedbackTags.length > 0 ? `${formatVoteLabel(run.userVote)} · ${feedbackTags.map((t) => FEEDBACK_TAG_LABELS[t]).join(', ')}` : formatVoteLabel(run.userVote)})`,
           tone: scoreTone(run.finalScore)
         }
       ]
     : [
+        { label: 'Chế độ tác vụ', value: TASK_MODE_LABELS[mode] },
         {
           label: 'Trạng thái / Test',
           value: `${formatOutcomeLabel(run.outcome)} · ${formatTestSignalLabel(run.testSignal)}`
@@ -232,6 +412,8 @@ function renderScoreDetails(run: EvaluatedRun) {
 
   return (
     <Stack gap="xs">
+      {tamperBlock}
+      {ceilingBlock}
       <KeyValue label="Chi tiết lý do chấm điểm" items={items} />
       {run.reasons.length > 0 && (
         <Text size="xs" muted>
@@ -304,8 +486,8 @@ function renderMatrixTab(snap: EvalSnapshot) {
         <Callout tone="warning" title="Dữ liệu hiện tại chưa được kiểm chứng">
           <Text size="xs">
             Các phiên lịch sử chưa có kết quả chạy test hoặc chấm DeepEval nên điểm đang giữ ở mức
-            tạm 3.0★. Hãy chuyển sang tab Phiên chạy và bấm "Chấm sâu (DeepEval)" hoặc "Tốt / Chưa
-            ổn" để có bảng xếp hạng chính xác.
+            tạm 3.0★. Hãy chuyển sang tab Phiên chạy và bấm &quot;Chấm DeepEval&quot; hoặc &quot;Tốt
+            / Chưa ổn&quot; để có bảng xếp hạng chính xác.
           </Text>
         </Callout>
       )}
@@ -426,23 +608,31 @@ function renderMatrixTab(snap: EvalSnapshot) {
   )
 }
 
-function renderDeepEvalSettings(status: DeepEvalConfigStatus | undefined, busy: boolean) {
+function renderDeepEvalSettings(
+  status: DeepEvalConfigStatus | undefined,
+  alignment: JudgeAlignmentMetrics | undefined,
+  busy: boolean
+) {
   const provider = read(deepEvalProviderAtom) ?? status?.provider ?? 'openai'
+  const savedProviderModel = status?.providerStatuses?.find((s) => s.provider === provider)?.model
   const model =
     read(deepEvalModelAtom) ||
-    status?.model ||
-    (provider === 'gemini' ? 'gemini-3.5-flash-lite' : 'gpt-4o-mini')
+    savedProviderModel ||
+    (provider === status?.provider ? status?.model : undefined) ||
+    DEFAULT_DEEPEVAL_MODELS[provider]
   const keyDraft = read(deepEvalKeyAtom)
+  const configured = status?.configuredProviders ?? (status?.hasApiKey && status.provider ? [status.provider] : [])
+  const activeOffsets = alignment?.offsetsByTask ? Object.entries(alignment.offsetsByTask) : []
 
   const title = status?.ready
-    ? `DeepEval: Sẵn sàng (${status.provider} · ${status.model})`
-    : 'Cài đặt DeepEval (Chấm điểm chuẩn xác bằng AI)'
+    ? `DeepEval: Sẵn sàng (${configured.length > 1 ? `${configured.length} providers · Cross-Family` : `${status.provider} · ${status.model}`})`
+    : 'Cài đặt DeepEval (Chấm điểm 3 trục & Cross-Family Judge)'
 
   return (
     <Collapsible title={title} defaultOpen={!status?.ready}>
       <Stack gap="sm">
         <KeyValue
-          label="Trạng thái môi trường"
+          label="Trạng thái môi trường & Hiệu chuẩn Judge"
           items={[
             {
               label: 'Python',
@@ -453,11 +643,44 @@ function renderDeepEvalSettings(status: DeepEvalConfigStatus | undefined, busy: 
               value: status?.deepevalInstalled ? 'Đã cài đặt' : 'Chưa cài (pip install deepeval)'
             },
             {
-              label: 'API Key (OS Keyring)',
-              value: status?.hasApiKey ? 'Đã lưu bảo mật' : 'Chưa nhập'
-            }
+              label: 'API Keys (OS Keyring)',
+              value:
+                configured.length > 0
+                  ? `${configured.map((p) => PROVIDER_LABELS[p]).join(', ')}${configured.length >= 2 ? ' (Cross-Family tự động)' : ' (nên thêm 1 provider khác họ)'}`
+                  : 'Chưa nhập'
+            },
+            {
+              label: 'Độ khớp Judge–User',
+              value:
+                alignment && alignment.sampleCount > 0
+                  ? `${alignment.agreementRate ?? 0}% khớp · MAE ${alignment.mae?.toFixed(2) ?? '—'}★ (${alignment.sampleCount} lượt vote · ${alignment.calibrationCaseCount} mẫu hiệu chuẩn)`
+                  : `Chưa đủ lượt vote (${alignment?.calibrationCaseCount ?? 0} mẫu hiệu chuẩn)`
+            },
+            ...(activeOffsets.length > 0
+              ? [
+                  {
+                    label: 'Hiệu chuẩn tự động',
+                    value: activeOffsets
+                      .map(
+                        ([t, off]) =>
+                          `${TASK_TYPE_LABELS[t as TaskType]}: ${(off ?? 0) > 0 ? '+' : ''}${(off ?? 0).toFixed(1)}★`
+                      )
+                      .join(' · ')
+                  }
+                ]
+              : [])
           ]}
         />
+
+        {status?.providerStatuses && status.providerStatuses.length > 0 && (
+          <Row gap="xs" wrap>
+            {status.providerStatuses.map((ps) => (
+              <Badge key={ps.provider} tone={ps.hasApiKey ? 'success' : 'neutral'}>
+                {PROVIDER_LABELS[ps.provider]}: {ps.hasApiKey ? 'Đã lưu key' : 'Chưa có'}
+              </Badge>
+            ))}
+          </Row>
+        )}
 
         {!status?.deepevalInstalled && (
           <Stack gap="xs">
@@ -469,38 +692,41 @@ function renderDeepEvalSettings(status: DeepEvalConfigStatus | undefined, busy: 
         )}
 
         <Text size="xs" muted>
-          Bước 2: Chọn nhà cung cấp &amp; dán API Key (lưu mã hóa trong Orca Keyring, không lưu ra
-          file thường):
+          Bước 2: Lưu API Key cho 1 hoặc nhiều nhà cung cấp (lưu mã hóa trong Orca Keyring). Khi có
+          từ 2 provider trở lên, plugin tự động chọn Judge khác họ model (Cross-Family) để chống
+          thiên vị.
         </Text>
 
-        <Collapsible title="Hướng dẫn lấy API Key & Tránh lỗi setup nhầm" defaultOpen={!status?.hasApiKey}>
+        <Collapsible
+          title="Hướng dẫn lấy API Key & Cross-Family Judge"
+          defaultOpen={!status?.hasApiKey}
+        >
           <Stack gap="xs">
             <Text size="xs" weight="semibold">
-              Cách A — Dùng Google Gemini (khuyên dùng nếu muốn tiết kiệm):
+              • Google Gemini (key AIza... / AQ....):
             </Text>
             <Text size="xs" muted>
-              1. Truy cập Google AI Studio (aistudio.google.com) và đăng nhập bằng tài khoản Google.
-            </Text>
-            <Text size="xs" muted>
-              2. Chọn Get API key → Create API key → copy chuỗi key (bắt đầu bằng AIza... hoặc AQ....).
-            </Text>
-            <Text size="xs" muted>
-              3. Chọn Provider "Google Gemini" và model "gemini-3.5-flash-lite" (tránh dùng gemini-2.5-flash vì tài khoản mới không còn được cấp).
+              Google AI Studio (aistudio.google.com) → model khuyên dùng: gemini-3.5-flash-lite.
             </Text>
             <Text size="xs" weight="semibold">
-              Cách B — Dùng OpenAI:
+              • OpenAI (key sk-...):
             </Text>
             <Text size="xs" muted>
-              Truy cập platform.openai.com/api-keys → Create new secret key → copy key (bắt đầu bằng sk-...) và chọn Provider "OpenAI" (gpt-4o-mini).
+              platform.openai.com/api-keys → model khuyên dùng: gpt-4o-mini.
             </Text>
             <Text size="xs" weight="semibold">
-              Lưu ý quan trọng cho người mới:
+              • Anthropic (key sk-ant-...):
             </Text>
             <Text size="xs" muted>
-              • Dán key xong nhớ bấm "Lưu cấu hình DeepEval" đến khi thấy "Đã lưu bảo mật" thì nút "Chấm DeepEval" mới bật sáng.
+              console.anthropic.com → model khuyên dùng: claude-3-5-haiku-latest.
+            </Text>
+            <Text size="xs" weight="semibold">
+              • Định tuyến Cross-Family tự động:
             </Text>
             <Text size="xs" muted>
-              • Nếu lỡ để nhầm Provider, plugin vẫn tự nhận diện key AIza.../AQ.... sang Gemini và sk-... sang OpenAI khi bạn bấm Lưu.
+              Chấm Antigravity/Gemini sẽ ưu tiên OpenAI/Anthropic; chấm Codex ưu tiên
+              Gemini/Anthropic; chấm Claude ưu tiên Gemini/OpenAI. Lưu thêm key mới không ghi đè key
+              của provider khác.
             </Text>
           </Stack>
         </Collapsible>
@@ -511,16 +737,17 @@ function renderDeepEvalSettings(status: DeepEvalConfigStatus | undefined, busy: 
             value={provider}
             options={[
               { value: 'openai', label: 'OpenAI (gpt-4o-mini)' },
-              { value: 'gemini', label: 'Google Gemini (gemini-3.5-flash-lite)' }
+              { value: 'gemini', label: 'Google Gemini (gemini-3.5-flash-lite)' },
+              { value: 'anthropic', label: 'Anthropic (claude-3-5-haiku-latest)' }
             ]}
             disabled={busy}
             onChange={(v) => {
               const nextProv = v as DeepEvalProvider
               set(deepEvalProviderAtom, nextProv)
-              set(
-                deepEvalModelAtom,
-                nextProv === 'gemini' ? 'gemini-3.5-flash-lite' : 'gpt-4o-mini'
-              )
+              const existingModel = status?.providerStatuses?.find(
+                (s) => s.provider === nextProv
+              )?.model
+              set(deepEvalModelAtom, existingModel || DEFAULT_DEEPEVAL_MODELS[nextProv])
             }}
           />
           <Input
@@ -535,7 +762,9 @@ function renderDeepEvalSettings(status: DeepEvalConfigStatus | undefined, busy: 
           label="API Key"
           type="password"
           placeholder={
-            status?.hasApiKey ? 'Đã có key (chỉ nhập nếu muốn đổi key mới)' : 'Dán API Key...'
+            status?.providerStatuses?.find((s) => s.provider === provider)?.hasApiKey
+              ? `Đã có key cho ${PROVIDER_LABELS[provider]} (chỉ nhập nếu muốn đổi)`
+              : `Dán API Key ${PROVIDER_LABELS[provider]}...`
           }
           value={keyDraft}
           disabled={busy}
@@ -568,12 +797,41 @@ function renderDeepEvalSettings(status: DeepEvalConfigStatus | undefined, busy: 
 }
 
 function renderRunCard(run: EvaluatedRun, busy: boolean, deepEvalReady: boolean) {
+  const currentTags = run.userFeedback?.tags ?? []
   const toggleVote = (target: 'up' | 'down') => {
     const nextVote: UserVote = run.userVote === target ? null : target
-    void runAction(() => plugin.request('eval.voteRun', { runId: run.id, vote: nextVote }))
+    void runAction(() =>
+      plugin.request('eval.voteRun', {
+        runId: run.id,
+        vote: nextVote,
+        ...(nextVote === 'down' && currentTags.length > 0 ? { tags: currentTags } : {})
+      })
+    )
+  }
+
+  const toggleFeedbackTag = (tag: FeedbackReasonTag) => {
+    const nextTags = currentTags.includes(tag)
+      ? currentTags.filter((t) => t !== tag)
+      : [...currentTags, tag]
+    void runAction(() =>
+      plugin.request('eval.voteRun', {
+        runId: run.id,
+        vote: 'down',
+        tags: nextTags
+      })
+    )
   }
 
   const conf = confidenceBadge(run)
+  const mode: TaskMode = run.taskMode ?? 'code'
+  const antiTamperCount = run.antiTamperFlags?.length ?? 0
+  const deepEvalRedFlags = run.deepEval?.dimensions
+    ? [
+        ...run.deepEval.dimensions.taskCompletion.redFlags,
+        ...run.deepEval.dimensions.groundedClaims.redFlags,
+        ...(run.deepEval.dimensions.diffHygiene?.redFlags ?? [])
+      ]
+    : []
 
   return (
     <Box key={run.id} border radius="md" padding="sm" background="card">
@@ -598,7 +856,7 @@ function renderRunCard(run: EvaluatedRun, busy: boolean, deepEvalReady: boolean)
               disabled={busy || !deepEvalReady}
               tooltip={
                 deepEvalReady
-                  ? 'Chấm sâu phiên này bằng DeepEval'
+                  ? 'Chấm sâu 3 trục bằng DeepEval (tự động chọn Judge khác họ nếu có)'
                   : 'Cài deepeval và nhập API Key ở trên để dùng'
               }
               onPress={() => {
@@ -630,24 +888,106 @@ function renderRunCard(run: EvaluatedRun, busy: boolean, deepEvalReady: boolean)
 
         <Row gap="xs" wrap>
           <Badge tone={conf.tone}>{conf.label}</Badge>
-          {run.reworkCount > 0 && (
-            <Badge tone="danger">Phải sửa lại {run.reworkCount} lần</Badge>
+          <Badge tone={mode === 'qa' ? 'neutral' : 'accent'}>
+            {mode === 'qa' ? 'Q&A' : 'Code'}
+          </Badge>
+          {run.buildSignal && run.buildSignal !== 'unknown' && (
+            <Badge tone={run.buildSignal === 'pass' ? 'success' : 'danger'}>
+              {run.buildSignal === 'pass' ? 'Build đạt' : 'Build lỗi'}
+            </Badge>
           )}
           {run.testSignal !== 'unknown' && (
             <Badge tone={run.testSignal === 'pass' ? 'success' : 'danger'}>
               {run.testSignal === 'pass' ? 'Test đạt' : 'Test lỗi'}
             </Badge>
           )}
+          {antiTamperCount > 0 && (
+            <Badge tone="danger">{`Anti-Tamper (${antiTamperCount})`}</Badge>
+          )}
+          {run.ceilingApplied && run.finalScore <= run.ceilingApplied.cap && (
+            <Badge tone="warning">{`Trần ${run.ceilingApplied.cap.toFixed(1)}★`}</Badge>
+          )}
+          {run.reworkCount > 0 && (
+            <Badge tone="danger">{`Phải sửa lại ${run.reworkCount} lần`}</Badge>
+          )}
+          {run.trajectory?.editedAfterLastVerify && (
+            <Badge tone="warning">Sửa sau verify</Badge>
+          )}
+          {run.trajectory && run.trajectory.errorLoopCount > 0 && (
+            <Badge tone="danger">{`Lặp lỗi (${run.trajectory.errorLoopCount})`}</Badge>
+          )}
           {run.skillsUsed.map((sk) => (
             <Badge key={sk} tone="accent">
-              skill: {sk}
+              {`skill: ${sk}`}
             </Badge>
           ))}
         </Row>
 
+        {run.userVote === 'down' && (
+          <Stack gap="xs">
+            <Text size="xs" muted>
+              Chọn nhanh lý do (tùy chọn, giúp hiệu chuẩn DeepEval):
+            </Text>
+            <Row gap="xs" wrap>
+              {ALL_FEEDBACK_TAGS.map((tag) => {
+                const active = currentTags.includes(tag)
+                return (
+                  <Button
+                    key={tag}
+                    size="xs"
+                    variant={active ? 'solid' : 'outline'}
+                    tone={active ? 'danger' : 'neutral'}
+                    disabled={busy}
+                    onPress={() => toggleFeedbackTag(tag)}
+                  >
+                    {FEEDBACK_TAG_LABELS[tag]}
+                  </Button>
+                )
+              })}
+            </Row>
+          </Stack>
+        )}
+
         {run.deepEval && (
-          <Callout tone="accent" title={`Nhận xét DeepEval (${run.deepEval.stars.toFixed(1)}★)`}>
-            <Text size="xs">{run.deepEval.reason}</Text>
+          <Callout
+            tone={deepEvalRedFlags.length > 0 ? 'warning' : 'accent'}
+            title={`Nhận xét DeepEval (${run.deepEval.stars.toFixed(1)}★${run.deepEval.judgeProvider ? ` · ${PROVIDER_LABELS[run.deepEval.judgeProvider]}` : ''})`}
+          >
+            <Stack gap="xs">
+              {run.deepEval.dimensions ? (
+                <Row gap="xs" wrap>
+                  <Badge tone={dimScoreTone(run.deepEval.dimensions.taskCompletion.score01)}>
+                    {`Hoàn thành: ${Math.round(run.deepEval.dimensions.taskCompletion.score01 * 100)}%`}
+                  </Badge>
+                  <Badge tone={dimScoreTone(run.deepEval.dimensions.groundedClaims.score01)}>
+                    {`Trung thực: ${Math.round(run.deepEval.dimensions.groundedClaims.score01 * 100)}%`}
+                  </Badge>
+                  {run.deepEval.dimensions.diffHygiene && (
+                    <Badge tone={dimScoreTone(run.deepEval.dimensions.diffHygiene.score01)}>
+                      {`Diff Hygiene: ${Math.round(run.deepEval.dimensions.diffHygiene.score01 * 100)}%`}
+                    </Badge>
+                  )}
+                  {run.deepEval.crossFamily === false && (
+                    <Badge tone="warning">Cùng họ model</Badge>
+                  )}
+                </Row>
+              ) : null}
+              <Text size="xs">{run.deepEval.reason}</Text>
+              {deepEvalRedFlags.length > 0 && (
+                <Stack gap="none">
+                  {deepEvalRedFlags.slice(0, 3).map((rf, idx) => (
+                    <Text key={`card_rf_${idx}`} size="xs" tone="danger">
+                      {`⚠ ${rf}`}
+                    </Text>
+                  ))}
+                </Stack>
+              )}
+              {run.deepEval.biasWarning && (
+                <Text size="xs" tone="warning">
+                  {`⚠ ${run.deepEval.biasWarning}`}
+                </Text>
+              )}
+            </Stack>
           </Callout>
         )}
 
@@ -660,23 +1000,42 @@ function renderRunCard(run: EvaluatedRun, busy: boolean, deepEvalReady: boolean)
                 Chỉnh sửa phiên chạy
               </Text>
               <Row justify="between" align="center" gap="xs" wrap>
-                <Select
-                  label="Đổi loại việc"
-                  value={run.taskType}
-                  options={ALL_TASK_TYPES.map((t) => ({
-                    value: t,
-                    label: TASK_TYPE_LABELS[t]
-                  }))}
-                  disabled={busy}
-                  onChange={(val) => {
-                    void runAction(() =>
-                      plugin.request('eval.overrideTaskType', {
-                        runId: run.id,
-                        taskType: val as TaskType
-                      })
-                    )
-                  }}
-                />
+                <Row gap="xs" wrap>
+                  <Select
+                    label="Đổi loại việc"
+                    value={run.taskType}
+                    options={ALL_TASK_TYPES.map((t) => ({
+                      value: t,
+                      label: TASK_TYPE_LABELS[t]
+                    }))}
+                    disabled={busy}
+                    onChange={(val) => {
+                      void runAction(() =>
+                        plugin.request('eval.overrideTaskType', {
+                          runId: run.id,
+                          taskType: val as TaskType
+                        })
+                      )
+                    }}
+                  />
+                  <Select
+                    label="Chế độ tác vụ"
+                    value={mode}
+                    options={[
+                      { value: 'code', label: TASK_MODE_LABELS.code },
+                      { value: 'qa', label: TASK_MODE_LABELS.qa }
+                    ]}
+                    disabled={busy}
+                    onChange={(val) => {
+                      void runAction(() =>
+                        plugin.request('eval.overrideTaskMode', {
+                          runId: run.id,
+                          taskMode: val as TaskMode
+                        })
+                      )
+                    }}
+                  />
+                </Row>
                 <Button
                   size="xs"
                   variant="ghost"
@@ -724,7 +1083,7 @@ function renderSessionsTab(snap: EvalSnapshot, busy: boolean) {
 
   return (
     <Stack gap="sm">
-      {renderDeepEvalSettings(snap.deepEvalStatus, busy)}
+      {renderDeepEvalSettings(snap.deepEvalStatus, snap.alignment, busy)}
 
       <Row gap="xs" wrap>
         <Select

@@ -2,6 +2,8 @@ export {}
 
 export type TaskType = 'bugfix' | 'feature' | 'refactor' | 'ui' | 'review' | 'ops'
 
+export type TaskMode = 'code' | 'qa'
+
 export type EvalOutcome =
   | 'success'
   | 'failure'
@@ -12,11 +14,95 @@ export type EvalOutcome =
 
 export type TestSignal = 'pass' | 'fail' | 'unknown'
 
+export type BuildSignal = 'pass' | 'fail' | 'unknown'
+
 export type UserVote = 'up' | 'down' | null
 
 export type ConfidenceLevel = 'verified' | 'partial' | 'unverified'
 
-export type DeepEvalProvider = 'openai' | 'gemini'
+export type DeepEvalProvider = 'openai' | 'gemini' | 'anthropic'
+
+export type ModelFamily = 'openai' | 'google' | 'anthropic' | 'unknown'
+
+export type AntiTamperCode =
+  | 'test_skipped'
+  | 'assertions_removed'
+  | 'checks_disabled'
+  | 'bugfix_test_only'
+
+export type AntiTamperFlag = {
+  code: AntiTamperCode
+  severity: 'high' | 'medium'
+  message: string
+  file?: string
+}
+
+export type HardCeilingInfo = {
+  cap: number
+  reason: string
+}
+
+export type TrajectorySummary = {
+  totalToolCalls: number
+  successfulToolCalls: number
+  failedToolCalls: number
+  toolSuccessRate: number | null
+  errorLoopCount: number
+  oscillationLoopCount: number
+  repeatedErrorCount: number
+  editedWithoutReadCount: number
+  editedAfterLastVerify: boolean
+}
+
+export type FeedbackReasonTag =
+  | 'wrong_requirement'
+  | 'ungrounded_claim'
+  | 'dirty_diff'
+  | 'error_loop_slow'
+  | 'broke_tests'
+
+export type UserFeedback = {
+  vote: UserVote
+  tags?: FeedbackReasonTag[]
+  note?: string
+  votedAt: number
+}
+
+export type CalibrationCase = {
+  id: string
+  runId: string
+  taskType: TaskType
+  taskMode: TaskMode
+  agent: string
+  title: string
+  judgeStars: number
+  userVote: 'up' | 'down'
+  tags: FeedbackReasonTag[]
+  note?: string
+  summary: string
+  createdAt: number
+}
+
+export type JudgeAlignmentMetrics = {
+  sampleCount: number
+  agreementRate: number | null
+  mae: number | null
+  calibrationCaseCount: number
+  offsetsByTask?: Partial<Record<TaskType, number>>
+}
+
+export type DeepEvalDimensionScore = {
+  score01: number
+  reason: string
+  evidences: string[]
+  redFlags: string[]
+}
+
+export type DeepEvalDimensions = {
+  taskCompletion: DeepEvalDimensionScore
+  groundedClaims: DeepEvalDimensionScore
+  diffHygiene?: DeepEvalDimensionScore | null
+}
 
 export type DeepEvalResult = {
   score01: number
@@ -24,6 +110,17 @@ export type DeepEvalResult = {
   reason: string
   metric: string
   evaluatedAt: number
+  dimensions?: DeepEvalDimensions
+  judgeProvider?: DeepEvalProvider
+  judgeModel?: string
+  crossFamily?: boolean
+  biasWarning?: string | null
+}
+
+export type ProviderKeyStatus = {
+  provider: DeepEvalProvider
+  model: string
+  hasApiKey: boolean
 }
 
 export type DeepEvalConfigStatus = {
@@ -33,6 +130,8 @@ export type DeepEvalConfigStatus = {
   provider: DeepEvalProvider
   model: string
   hasApiKey: boolean
+  configuredProviders?: DeepEvalProvider[]
+  providerStatuses?: ProviderKeyStatus[]
   ready: boolean
 }
 
@@ -43,6 +142,11 @@ export type ScoreBreakdown = {
   speedPts: number
   total100: number
   voteDelta: number
+  tokenBaseline?: number
+  tokenRatio?: number | null
+  tier2Stars?: number
+  tier3Stars?: number | null
+  calibrationOffset?: number
 }
 
 export type EvaluatedRun = {
@@ -54,6 +158,7 @@ export type EvaluatedRun = {
   workspaceName: string
   title: string
   taskType: TaskType
+  taskMode?: TaskMode
   skillsUsed: string[]
   outcome: EvalOutcome
   firstPass: boolean
@@ -61,16 +166,27 @@ export type EvaluatedRun = {
   blockedCount: number
   toolCallCount: number
   loopCount: number
+  trajectory?: TrajectorySummary
   durationMs: number
   totalTokens: number
   diffFiles: number
   diffInsertions: number
   diffDeletions: number
   testSignal: TestSignal
+  buildSignal?: BuildSignal
+  antiTamperFlags?: AntiTamperFlag[]
+  ceilingApplied?: HardCeilingInfo | null
+  fullPrompt?: string
+  commandLogs?: string
+  diffPatchExcerpt?: string
+  changedFiles?: string[]
+  baselineSha?: string | null
+  afterSha?: string | null
   autoScore: number
   finalScore: number
   confidence?: ConfidenceLevel
   userVote: UserVote
+  userFeedback?: UserFeedback
   deepEval?: DeepEvalResult
   breakdown?: ScoreBreakdown
   reasons: string[]
@@ -142,6 +258,7 @@ export type EvalSnapshot = {
   topSkill: string | null
   activeAgentsCount: number
   deepEvalStatus?: DeepEvalConfigStatus
+  alignment?: JudgeAlignmentMetrics
   runs: EvaluatedRun[]
   matrix: AgentMatrixRow[]
   skills: SkillImpactRow[]
@@ -155,9 +272,30 @@ export const TASK_TYPE_LABELS: Record<TaskType, string> = {
   feature: 'New Feature',
   refactor: 'Refactor',
   ui: 'UI / Frontend',
-  review: 'Review / Test',
+  review: 'Review / Q&A / Test',
   ops: 'Ops / Debug'
 }
+
+export const TASK_MODE_LABELS: Record<TaskMode, string> = {
+  code: 'Code (Sửa mã)',
+  qa: 'Q&A (Chỉ đọc)'
+}
+
+export const FEEDBACK_TAG_LABELS: Record<FeedbackReasonTag, string> = {
+  wrong_requirement: 'Sai yêu cầu',
+  ungrounded_claim: 'Bịa/chưa kiểm chứng',
+  dirty_diff: 'Sửa thừa/bẩn diff',
+  error_loop_slow: 'Lặp lỗi/chậm',
+  broke_tests: 'Làm hỏng test'
+}
+
+export const ALL_FEEDBACK_TAGS: readonly FeedbackReasonTag[] = [
+  'wrong_requirement',
+  'ungrounded_claim',
+  'dirty_diff',
+  'error_loop_slow',
+  'broke_tests'
+]
 
 export const ALL_TASK_TYPES: readonly TaskType[] = [
   'bugfix',
@@ -168,12 +306,33 @@ export const ALL_TASK_TYPES: readonly TaskType[] = [
   'ops'
 ]
 
+export const ALL_DEEPEVAL_PROVIDERS: readonly DeepEvalProvider[] = [
+  'openai',
+  'gemini',
+  'anthropic'
+]
+
+export const DEFAULT_DEEPEVAL_MODELS: Record<DeepEvalProvider, string> = {
+  openai: 'gpt-4o-mini',
+  gemini: 'gemini-3.5-flash-lite',
+  anthropic: 'claude-3-5-haiku-latest'
+}
+
 declare module 'orca' {
   interface PluginRequests {
     'eval.getSnapshot': { output: EvalSnapshot }
     'eval.syncSessions': { output: EvalSnapshot }
-    'eval.voteRun': { input: { runId: string; vote: UserVote }; output: EvalSnapshot }
+    'eval.voteRun': {
+      input: {
+        runId: string
+        vote: UserVote
+        tags?: FeedbackReasonTag[]
+        note?: string
+      }
+      output: EvalSnapshot
+    }
     'eval.overrideTaskType': { input: { runId: string; taskType: TaskType }; output: EvalSnapshot }
+    'eval.overrideTaskMode': { input: { runId: string; taskMode: TaskMode }; output: EvalSnapshot }
     'eval.saveDeepEvalConfig': {
       input: { provider: DeepEvalProvider; model?: string; apiKey?: string }
       output: EvalSnapshot
