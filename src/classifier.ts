@@ -92,8 +92,11 @@ const TASK_PATTERNS: readonly { type: TaskType; patterns: readonly RegExp[] }[] 
   }
 ]
 
-const FOLLOWUP_REWORK_PATTERN =
-  /(?:vẫn\s+lỗi|sai\s+rồi|sửa\s+lại|chưa\s+được|làm\s+lại|\b(?:still|again|wrong|broken|fail(?:ed|ing)?|revert|undo|not\s+work)\b)/i
+const EXPLICIT_REWORK_PATTERN =
+  /(?:vẫn\s+(?:lỗi|bị|sai|fail|hỏng)|sai\s+rồi|sửa\s+lại|chưa\s+(?:được|chạy|đúng|ổn|xong)|làm\s+lại|hoàn\s+tác|quay\s+lại\s+như\s+cũ|\b(?:still\s+(?:broken|fail(?:ed|ing)?|wrong|error|bug|not\s+work(?:ing)?)|try\s+again|fix\s+(?:it|this)\s+again|didn'?t\s+(?:work|fix)|not\s+working|wrong\s+(?:result|output|fix|answer)|revert|undo|regression)\b)/i
+
+const NEW_TASK_OPENER_PATTERN =
+  /(?:(?:^|\s)(?:giờ|bây\s+giờ|tiếp\s+theo|tiếp\s+tục|sang\s+phần|chuyển\s+sang|mở\s+task|task\s+mới|tính\s+năng\s+mới|lỗi\s+khác|bug\s+khác)|\b(?:next\s+task|new\s+feature|another\s+(?:bug|issue|task)|now\s+(?:fix|add|build|implement|create)|move\s+on\s+to)\b)/i
 
 const TEST_FAIL_PATTERNS: readonly RegExp[] = [
   /ℹ\s+fail\s+[1-9]\d*/i,
@@ -213,12 +216,16 @@ export function classifyTaskType(text: string): TaskType {
 }
 
 /**
- * Detects whether a follow-up prompt indicates rework/correction on the previous run.
- * Formula: Check bounded negative correction keywords in prompt text.
- * Warning: Intentionally conservative so normal next-step prompts do not penalize previous runs.
+ * Detects whether a follow-up prompt indicates rework/correction on the previous run rather than a new task.
+ * Formula: Require explicit correction phrases and ignore new-task openers like "giờ fix lỗi khác...".
+ * Warning: Intentionally conservative so opening a new bugfix task within 10 minutes does not penalize the prior run.
  */
 export function isLikelyReworkPrompt(prompt: string): boolean {
-  return FOLLOWUP_REWORK_PATTERN.test(prompt.trim())
+  const clean = prompt.trim()
+  if (!clean) return false
+  if (EXPLICIT_REWORK_PATTERN.test(clean)) return true
+  if (NEW_TASK_OPENER_PATTERN.test(clean)) return false
+  return false
 }
 
 /**

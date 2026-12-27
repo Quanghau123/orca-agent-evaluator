@@ -28,8 +28,10 @@ import {
   type PanelSetup
 } from 'orca'
 import {
+  ALL_FEEDBACK_TAGS,
   ALL_TASK_TYPES,
   DEFAULT_DEEPEVAL_MODELS,
+  FEEDBACK_TAG_LABELS,
   TASK_MODE_LABELS,
   TASK_TYPE_LABELS,
   type BuildSignal,
@@ -39,6 +41,8 @@ import {
   type EvalOutcome,
   type EvalSnapshot,
   type EvaluatedRun,
+  type FeedbackReasonTag,
+  type JudgeAlignmentMetrics,
   type TaskMode,
   type TaskType,
   type TestSignal,
@@ -151,30 +155,6 @@ function formatVoteLabel(vote: UserVote): string {
   return 'Chưa đánh giá'
 }
 
-function buildDeepEvalAdjustments(run: EvaluatedRun): string {
-  const parts: string[] = []
-  if (run.outcome === 'failure') parts.push('-1.2★ (Thất bại)')
-  if (run.outcome === 'cancellation' || run.outcome === 'interruption') {
-    parts.push('-0.8★ (Bị dừng/hủy)')
-  }
-  if (run.testSignal === 'pass') parts.push('+0.2★ (Test đạt)')
-  if (run.testSignal === 'fail') parts.push('-0.8★ (Test lỗi)')
-  if (run.buildSignal === 'pass' && run.testSignal !== 'pass') parts.push('+0.1★ (Build đạt)')
-  if (run.buildSignal === 'fail') parts.push('-0.6★ (Build lỗi)')
-  if (!run.firstPass && run.reworkCount > 0) {
-    parts.push(
-      `-${Math.min(1.0, run.reworkCount * 0.4).toFixed(1)}★ (Sửa lại ${run.reworkCount} lần)`
-    )
-  }
-  if (run.loopCount > 0) {
-    parts.push(`-${Math.min(0.6, run.loopCount * 0.2).toFixed(1)}★ (Lặp lệnh ${run.loopCount} lần)`)
-  }
-  if (run.ceilingApplied) {
-    parts.push(`Trần ${run.ceilingApplied.cap.toFixed(1)}★`)
-  }
-  return parts.length > 0 ? parts.join(' · ') : 'Không cộng/trừ thêm'
-}
-
 function renderDimensionCard(title: string, dim: DeepEvalDimensionScore) {
   const pct = Math.round(dim.score01 * 100)
   return (
@@ -211,11 +191,36 @@ function renderDimensionCard(title: string, dim: DeepEvalDimensionScore) {
   )
 }
 
+function formatTrajectorySummary(run: EvaluatedRun): string | null {
+  const tr = run.trajectory
+  if (!tr || tr.totalToolCalls === 0) return null
+  const parts: string[] = [
+    `${tr.successfulToolCalls}/${tr.totalToolCalls} tool OK${tr.toolSuccessRate !== null ? ` (${Math.round(tr.toolSuccessRate * 100)}%)` : ''}`
+  ]
+  if (tr.errorLoopCount > 0) parts.push(`lặp lỗi ${tr.errorLoopCount}`)
+  if (tr.oscillationLoopCount > 0) parts.push(`dao động A-B ${tr.oscillationLoopCount}`)
+  if (tr.editedAfterLastVerify) parts.push('sửa sau verify')
+  if (tr.editedWithoutReadCount > 0) parts.push(`sửa ${tr.editedWithoutReadCount} file chưa đọc`)
+  return parts.join(' · ')
+}
+
+function formatTokenBreakdown(run: EvaluatedRun): string {
+  const b = run.breakdown
+  const tokStr = formatTokens(run.totalTokens)
+  if (b?.tokenBaseline && b.tokenRatio !== undefined && b.tokenRatio !== null) {
+    return `${b.tokenPts}/20 đ (${tokStr} tok · ${b.tokenRatio}x mốc ${formatTokens(b.tokenBaseline)})`
+  }
+  const diffSummary = `+${run.diffInsertions}/-${run.diffDeletions} (${run.diffFiles} files)`
+  return `${b?.tokenPts ?? 10}/20 đ (${tokStr} tok · ${diffSummary})`
+}
+
 function renderScoreDetails(run: EvaluatedRun) {
   const level = run.confidence ?? 'unverified'
   const mode: TaskMode = run.taskMode ?? 'code'
   const diffSummary = `+${run.diffInsertions}/-${run.diffDeletions} (${run.diffFiles} files)`
   const flags = run.antiTamperFlags ?? []
+  const trajectoryLine = formatTrajectorySummary(run)
+  const feedbackTags = run.userFeedback?.tags ?? []
 
   const tamperBlock =
     flags.length > 0 ? (
@@ -240,20 +245,47 @@ function renderScoreDetails(run: EvaluatedRun) {
     const judgeInfo = run.deepEval.judgeProvider
       ? `${PROVIDER_LABELS[run.deepEval.judgeProvider]} (${run.deepEval.judgeModel ?? DEFAULT_DEEPEVAL_MODELS[run.deepEval.judgeProvider]})${run.deepEval.crossFamily === false ? ' · Cùng họ model' : ' · Khác họ (Cross-Family)'}`
       : run.deepEval.metric
+    const b = run.breakdown
 
     const items: KeyValueItem[] = [
       { label: 'Chế độ tác vụ', value: TASK_MODE_LABELS[mode] },
       {
-        label: 'Điểm gốc DeepEval',
+        label: 'Tầng 3 — DeepEval',
         value: `${run.deepEval.stars.toFixed(1)}★ (${run.deepEval.metric})`
       },
       { label: 'Judge sử dụng', value: judgeInfo },
+      ...(b
+        ? [
+            {
+              label: 'Tầng 2 — Quá trình & Hiệu suất',
+              value: `${b.tier2Stars !== undefined ? `${b.tier2Stars.toFixed(1)}★` : `${b.total100}/100 đ`} (KQ ${b.outcomePts}/40 · Gọn ${b.cleanlinessPts}/25 · Token ${b.tokenPts}/20 · Tốc độ ${b.speedPts}/15)`
+            },
+            {
+              label: 'Hiệu suất Token',
+              value: formatTokenBreakdown(run)
+            }
+          ]
+        : []),
+      ...(trajectoryLine ? [{ label: 'Trajectory (Tool)', value: trajectoryLine }] : []),
       {
         label: 'Build / Test',
         value: `${formatBuildSignalLabel(run.buildSignal)} · ${formatTestSignalLabel(run.testSignal)}`
       },
-      { label: 'Điều chỉnh kỹ thuật', value: buildDeepEvalAdjustments(run) },
-      { label: 'Đánh giá của bạn', value: formatVoteLabel(run.userVote) },
+      {
+        label: 'Đánh giá của bạn',
+        value:
+          feedbackTags.length > 0
+            ? `${formatVoteLabel(run.userVote)} · ${feedbackTags.map((t) => FEEDBACK_TAG_LABELS[t]).join(', ')}`
+            : formatVoteLabel(run.userVote)
+      },
+      ...(b?.calibrationOffset
+        ? [
+            {
+              label: 'Hiệu chuẩn lịch sử',
+              value: `${b.calibrationOffset > 0 ? '+' : ''}${b.calibrationOffset.toFixed(1)}★`
+            }
+          ]
+        : []),
       {
         label: 'Điểm cuối cùng',
         value: run.userVote
@@ -316,6 +348,7 @@ function renderScoreDetails(run: EvaluatedRun) {
         label: 'Trạng thái / Build / Test',
         value: `${formatOutcomeLabel(run.outcome)} · ${formatBuildSignalLabel(run.buildSignal)} · ${formatTestSignalLabel(run.testSignal)}`
       },
+      ...(trajectoryLine ? [{ label: 'Trajectory (Tool)', value: trajectoryLine }] : []),
       { label: 'Code sửa', value: diffSummary },
       { label: 'Đánh giá của bạn', value: formatVoteLabel(run.userVote) }
     ]
@@ -341,12 +374,13 @@ function renderScoreDetails(run: EvaluatedRun) {
           value: `${b.outcomePts}/40 đ (${formatOutcomeLabel(run.outcome)}, ${formatBuildSignalLabel(run.buildSignal)}, ${formatTestSignalLabel(run.testSignal)})`
         },
         {
-          label: 'Gọn gàng (1-Pass)',
-          value: `${b.cleanlinessPts}/25 đ (${run.firstPass ? 'Đúng lượt đầu' : `Sửa lại ${run.reworkCount} lần`}${run.loopCount > 0 ? `, lặp ${run.loopCount} lần` : ''})`
+          label: 'Gọn gàng & Trajectory',
+          value: `${b.cleanlinessPts}/25 đ (${run.firstPass ? 'Đúng lượt đầu' : `Sửa lại ${run.reworkCount} lần`}${run.loopCount > 0 ? `, lặp lỗi ${run.loopCount} lần` : ''})`
         },
+        ...(trajectoryLine ? [{ label: 'Chi tiết Tool', value: trajectoryLine }] : []),
         {
           label: 'Hiệu suất Token',
-          value: `${b.tokenPts}/20 đ (${formatTokens(run.totalTokens)} tok · ${diffSummary})`
+          value: formatTokenBreakdown(run)
         },
         {
           label: 'Tốc độ & Trôi chảy',
@@ -358,7 +392,7 @@ function renderScoreDetails(run: EvaluatedRun) {
         },
         {
           label: 'Điểm cuối cùng',
-          value: `${run.finalScore.toFixed(1)}★ (${formatVoteLabel(run.userVote)})`,
+          value: `${run.finalScore.toFixed(1)}★ (${feedbackTags.length > 0 ? `${formatVoteLabel(run.userVote)} · ${feedbackTags.map((t) => FEEDBACK_TAG_LABELS[t]).join(', ')}` : formatVoteLabel(run.userVote)})`,
           tone: scoreTone(run.finalScore)
         }
       ]
@@ -574,7 +608,11 @@ function renderMatrixTab(snap: EvalSnapshot) {
   )
 }
 
-function renderDeepEvalSettings(status: DeepEvalConfigStatus | undefined, busy: boolean) {
+function renderDeepEvalSettings(
+  status: DeepEvalConfigStatus | undefined,
+  alignment: JudgeAlignmentMetrics | undefined,
+  busy: boolean
+) {
   const provider = read(deepEvalProviderAtom) ?? status?.provider ?? 'openai'
   const savedProviderModel = status?.providerStatuses?.find((s) => s.provider === provider)?.model
   const model =
@@ -584,6 +622,7 @@ function renderDeepEvalSettings(status: DeepEvalConfigStatus | undefined, busy: 
     DEFAULT_DEEPEVAL_MODELS[provider]
   const keyDraft = read(deepEvalKeyAtom)
   const configured = status?.configuredProviders ?? (status?.hasApiKey && status.provider ? [status.provider] : [])
+  const activeOffsets = alignment?.offsetsByTask ? Object.entries(alignment.offsetsByTask) : []
 
   const title = status?.ready
     ? `DeepEval: Sẵn sàng (${configured.length > 1 ? `${configured.length} providers · Cross-Family` : `${status.provider} · ${status.model}`})`
@@ -593,7 +632,7 @@ function renderDeepEvalSettings(status: DeepEvalConfigStatus | undefined, busy: 
     <Collapsible title={title} defaultOpen={!status?.ready}>
       <Stack gap="sm">
         <KeyValue
-          label="Trạng thái môi trường"
+          label="Trạng thái môi trường & Hiệu chuẩn Judge"
           items={[
             {
               label: 'Python',
@@ -609,7 +648,27 @@ function renderDeepEvalSettings(status: DeepEvalConfigStatus | undefined, busy: 
                 configured.length > 0
                   ? `${configured.map((p) => PROVIDER_LABELS[p]).join(', ')}${configured.length >= 2 ? ' (Cross-Family tự động)' : ' (nên thêm 1 provider khác họ)'}`
                   : 'Chưa nhập'
-            }
+            },
+            {
+              label: 'Độ khớp Judge–User',
+              value:
+                alignment && alignment.sampleCount > 0
+                  ? `${alignment.agreementRate ?? 0}% khớp · MAE ${alignment.mae?.toFixed(2) ?? '—'}★ (${alignment.sampleCount} lượt vote · ${alignment.calibrationCaseCount} mẫu hiệu chuẩn)`
+                  : `Chưa đủ lượt vote (${alignment?.calibrationCaseCount ?? 0} mẫu hiệu chuẩn)`
+            },
+            ...(activeOffsets.length > 0
+              ? [
+                  {
+                    label: 'Hiệu chuẩn tự động',
+                    value: activeOffsets
+                      .map(
+                        ([t, off]) =>
+                          `${TASK_TYPE_LABELS[t as TaskType]}: ${(off ?? 0) > 0 ? '+' : ''}${(off ?? 0).toFixed(1)}★`
+                      )
+                      .join(' · ')
+                  }
+                ]
+              : [])
           ]}
         />
 
@@ -738,9 +797,29 @@ function renderDeepEvalSettings(status: DeepEvalConfigStatus | undefined, busy: 
 }
 
 function renderRunCard(run: EvaluatedRun, busy: boolean, deepEvalReady: boolean) {
+  const currentTags = run.userFeedback?.tags ?? []
   const toggleVote = (target: 'up' | 'down') => {
     const nextVote: UserVote = run.userVote === target ? null : target
-    void runAction(() => plugin.request('eval.voteRun', { runId: run.id, vote: nextVote }))
+    void runAction(() =>
+      plugin.request('eval.voteRun', {
+        runId: run.id,
+        vote: nextVote,
+        ...(nextVote === 'down' && currentTags.length > 0 ? { tags: currentTags } : {})
+      })
+    )
+  }
+
+  const toggleFeedbackTag = (tag: FeedbackReasonTag) => {
+    const nextTags = currentTags.includes(tag)
+      ? currentTags.filter((t) => t !== tag)
+      : [...currentTags, tag]
+    void runAction(() =>
+      plugin.request('eval.voteRun', {
+        runId: run.id,
+        vote: 'down',
+        tags: nextTags
+      })
+    )
   }
 
   const conf = confidenceBadge(run)
@@ -831,12 +910,43 @@ function renderRunCard(run: EvaluatedRun, busy: boolean, deepEvalReady: boolean)
           {run.reworkCount > 0 && (
             <Badge tone="danger">{`Phải sửa lại ${run.reworkCount} lần`}</Badge>
           )}
+          {run.trajectory?.editedAfterLastVerify && (
+            <Badge tone="warning">Sửa sau verify</Badge>
+          )}
+          {run.trajectory && run.trajectory.errorLoopCount > 0 && (
+            <Badge tone="danger">{`Lặp lỗi (${run.trajectory.errorLoopCount})`}</Badge>
+          )}
           {run.skillsUsed.map((sk) => (
             <Badge key={sk} tone="accent">
               {`skill: ${sk}`}
             </Badge>
           ))}
         </Row>
+
+        {run.userVote === 'down' && (
+          <Stack gap="xs">
+            <Text size="xs" muted>
+              Chọn nhanh lý do (tùy chọn, giúp hiệu chuẩn DeepEval):
+            </Text>
+            <Row gap="xs" wrap>
+              {ALL_FEEDBACK_TAGS.map((tag) => {
+                const active = currentTags.includes(tag)
+                return (
+                  <Button
+                    key={tag}
+                    size="xs"
+                    variant={active ? 'solid' : 'outline'}
+                    tone={active ? 'danger' : 'neutral'}
+                    disabled={busy}
+                    onPress={() => toggleFeedbackTag(tag)}
+                  >
+                    {FEEDBACK_TAG_LABELS[tag]}
+                  </Button>
+                )
+              })}
+            </Row>
+          </Stack>
+        )}
 
         {run.deepEval && (
           <Callout
@@ -973,7 +1083,7 @@ function renderSessionsTab(snap: EvalSnapshot, busy: boolean) {
 
   return (
     <Stack gap="sm">
-      {renderDeepEvalSettings(snap.deepEvalStatus, busy)}
+      {renderDeepEvalSettings(snap.deepEvalStatus, snap.alignment, busy)}
 
       <Row gap="xs" wrap>
         <Select

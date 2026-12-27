@@ -1,5 +1,10 @@
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import {
+  computeJudgeAlignmentMetrics,
+  extractCalibrationCases,
+  selectCalibrationExamplesForRun
+} from './calibration'
+import {
   classifyTaskMode,
   classifyTaskType,
   detectTestSignalFromLines,
@@ -23,8 +28,9 @@ import {
   parseGitPorcelain,
   parseGitShortStat
 } from './git'
-import type { DeepEvalResult, EvaluatedRun } from './protocol'
-import { applyUserVote, computeAutoScore } from './scoring'
+import type { CalibrationCase, DeepEvalResult, EvaluatedRun } from './protocol'
+import { applyUserVote, computeAutoScore, computeWorkspaceTokenMedians } from './scoring'
+import { analyzeTrajectory, classifyToolEvent, extractTrajectoryFromTranscript } from './trajectory'
 import { createWorker } from './worker'
 
 test('P0.1: classifier separates taskMode (code vs qa), improves taskType, and parses build/test signals', () => {
@@ -305,7 +311,7 @@ test('P0.3: computeAutoScore & applyUserVote enforce Hard Ceilings uniformly acr
   })
   assert.equal(zeroDiffCode.score, 2.8)
 
-  // Same run in QA mode is NOT capped for diff=0 or missing test
+  // Same run in QA mode is NOT capped for diff=0 or missing test (real Tier-2 + Tier-3 combined)
   const qaDeepEval = computeAutoScore({
     outcome: 'success',
     firstPass: true,
@@ -318,6 +324,7 @@ test('P0.3: computeAutoScore & applyUserVote enforce Hard Ceilings uniformly acr
     diffInsertions: 0,
     diffDeletions: 0,
     testSignal: 'unknown',
+    taskType: 'review',
     taskMode: 'qa',
     deepEval: {
       score01: 0.95,
@@ -327,8 +334,10 @@ test('P0.3: computeAutoScore & applyUserVote enforce Hard Ceilings uniformly acr
       evaluatedAt: 1000
     }
   })
-  assert.equal(qaDeepEval.score, 4.8)
+  assert.ok(qaDeepEval.score >= 4.6)
   assert.equal(qaDeepEval.ceilingApplied, null)
+  assert.equal(qaDeepEval.breakdown.tier3Stars, 4.8)
+  assert.ok((qaDeepEval.breakdown.tier2Stars ?? 0) >= 4.4)
 
   // Code run with diff but no build/test pass caps at 3.8★ (heuristic) and 4.2★ (DeepEval)
   const partialCode = computeAutoScore({
@@ -756,11 +765,331 @@ test('worker tracks hooks, fixes firstPass on failure, enforces hard ceilings, o
   assert.equal(deepEvalCalls[0]?.provider, 'gemini')
   assert.equal(deepEvalCalls[0]?.crossFamily, true)
 
-  // 9. Override taskMode from 'code' -> 'qa' lifts the code build/test ceiling to full DeepEval 4.6★!
+  // 9. Override taskMode from 'code' -> 'qa' lifts the code build/test ceiling above 4.2★!
   snap = await worker.request('eval.overrideTaskMode', { runId: codexRun.id, taskMode: 'qa' })
   const qaCodex = snap.runs.find((r) => r.id === codexRun.id)!
   assert.equal(qaCodex.taskMode, 'qa')
-  assert.equal(qaCodex.finalScore, 4.6)
+  assert.ok(qaCodex.finalScore > 4.2)
 
+  // 10. P3.1: Downvote with quick reason tags persists userFeedback + Calibration Store, and injects into next DeepEval!
+  const claudeRun = snap.runs.find((r) => r.sessionId === 'sess_live_1')!
+  snap = await worker.request('eval.voteRun', {
+    runId: claudeRun.id,
+    vote: 'down',
+    tags: ['ungrounded_claim', 'broke_tests'],
+    note: 'Tuyên bố pass nhưng thiếu test biên'
+  })
+  const votedClaude = snap.runs.find((r) => r.id === claudeRun.id)!
+  assert.deepEqual(votedClaude.userFeedback?.tags, ['ungrounded_claim', 'broke_tests'])
+  assert.ok((snap.alignment?.sampleCount ?? 0) >= 1)
+  assert.ok((snap.alignment?.calibrationCaseCount ?? 0) >= 1)
+  const storedCalibration = host.data().storage['eval.calibration.v1'] as CalibrationCase[]
+  assert.ok(Array.isArray(storedCalibration) && storedCalibration.length >= 1)
+
+  await worker.deactivate()
+})
+
+test('P2.1: Trajectory Analyzer detects oscillation A-B-A-B, repeated errors, edit-without-read, edit-after-verify, offline transcripts, and conservative rework', () => {
+  // Valid distinct file reads produce zero loops & 100% tool success rate
+  const cleanReads = analyzeTrajectory([
+    classifyToolEvent({ tool: 'read_file', input: { Path: 'src/a.ts' }, output: 'ok', ts: 1 }),
+    classifyToolEvent({ tool: 'read_file', input: { Path: 'src/b.ts' }, output: 'ok', ts: 2 }),
+    classifyToolEvent({ tool: 'read_file', input: { Path: 'src/c.ts' }, output: 'ok', ts: 3 }),
+    classifyToolEvent({ tool: 'read_file', input: { Path: 'src/d.ts' }, output: 'ok', ts: 4 })
+  ])
+  assert.equal(cleanReads.errorLoopCount, 0)
+  assert.equal(cleanReads.toolSuccessRate, 1)
+  assert.equal(cleanReads.editedWithoutReadCount, 0)
+  assert.equal(cleanReads.editedAfterLastVerify, false)
+
+  // Oscillation A->B->A->B + repeated errorSignature + edit-without-read + edit-after-verify
+  const chaotic = analyzeTrajectory([
+    classifyToolEvent({ tool: 'edit_file', input: { Path: 'src/auth.ts' }, output: 'ok', ts: 1 }),
+    classifyToolEvent({
+      tool: 'run_command',
+      input: { CommandLine: 'npm test' },
+      output: 'AssertionError: expected 200 to equal 401',
+      ts: 2
+    }),
+    classifyToolEvent({ tool: 'edit_file', input: { Path: 'src/auth.ts' }, output: 'ok', ts: 3 }),
+    classifyToolEvent({
+      tool: 'run_command',
+      input: { CommandLine: 'npm test' },
+      output: 'AssertionError: expected 200 to equal 401',
+      ts: 4
+    }),
+    classifyToolEvent({ tool: 'edit_file', input: { Path: 'src/auth.ts' }, output: 'ok', ts: 5 })
+  ])
+  assert.equal(chaotic.totalToolCalls, 5)
+  assert.equal(chaotic.failedToolCalls, 2)
+  assert.equal(chaotic.toolSuccessRate, 0.6)
+  assert.ok(chaotic.oscillationLoopCount >= 1)
+  assert.ok(chaotic.repeatedErrorCount >= 1)
+  assert.ok(chaotic.errorLoopCount >= 1)
+  assert.equal(chaotic.editedWithoutReadCount, 1)
+  assert.equal(chaotic.editedAfterLastVerify, true)
+
+  // Offline trajectory extraction from Claude Code JSONL
+  const claudeTrace = [
+    JSON.stringify({
+      type: 'assistant',
+      message: { role: 'assistant', content: [{ type: 'tool_use', name: 'Read', input: { file_path: 'src/x.ts' } }] }
+    }),
+    JSON.stringify({
+      type: 'user',
+      message: { role: 'user', content: [{ type: 'tool_result', content: 'export const x = 1', is_error: false }] }
+    }),
+    JSON.stringify({
+      type: 'assistant',
+      message: { role: 'assistant', content: [{ type: 'tool_use', name: 'Edit', input: { file_path: 'src/x.ts' } }] }
+    }),
+    JSON.stringify({
+      type: 'user',
+      message: { role: 'user', content: [{ type: 'tool_result', content: 'updated', is_error: false }] }
+    }),
+    JSON.stringify({
+      type: 'assistant',
+      message: { role: 'assistant', content: [{ type: 'tool_use', name: 'Bash', input: { command: 'pytest' } }] }
+    }),
+    JSON.stringify({
+      type: 'user',
+      message: { role: 'user', content: [{ type: 'tool_result', content: 'FAILED tests/test_x.py::test_a', is_error: true }] }
+    })
+  ].join('\n')
+  const offline = extractTrajectoryFromTranscript(claudeTrace)
+  assert.equal(offline.totalToolCalls, 3)
+  assert.equal(offline.failedToolCalls, 1)
+  assert.equal(offline.editedWithoutReadCount, 0)
+  assert.equal(offline.editedAfterLastVerify, false)
+
+  // Improved rework detection avoids false positives on new tasks
+  assert.equal(isLikelyReworkPrompt('vẫn lỗi rồi, sửa lại giúp tôi'), true)
+  assert.equal(isLikelyReworkPrompt('still failing after your edit'), true)
+  assert.equal(isLikelyReworkPrompt('giờ fix lỗi khác ở trang login giúp tôi'), false)
+  assert.equal(isLikelyReworkPrompt('now fix another bug in billing'), false)
+})
+
+test('P2.2: Token-to-Outcome Efficiency rewards concise bugfixes, penalizes bloat/waste, and preserves real Tier-2 breakdown with DeepEval', () => {
+  // Concise 2-line bugfix using 30k tokens (<= 40k bugfix baseline) is NOT penalized by tiny diffLines
+  const conciseBugfix = computeAutoScore({
+    outcome: 'success',
+    firstPass: true,
+    reworkCount: 0,
+    blockedCount: 0,
+    loopCount: 0,
+    durationMs: 120_000,
+    totalTokens: 30_000,
+    diffFiles: 1,
+    diffInsertions: 2,
+    diffDeletions: 1,
+    testSignal: 'pass',
+    taskType: 'bugfix',
+    taskMode: 'code'
+  })
+  assert.ok(conciseBugfix.breakdown.tokenPts >= 17)
+  assert.equal(conciseBugfix.breakdown.tokenBaseline, 40_000)
+
+  // Bloated 300-line feature using 210k tokens (> 2.4x of 80k baseline) is NOT rewarded
+  const bloatedFeature = computeAutoScore({
+    outcome: 'success',
+    firstPass: true,
+    reworkCount: 0,
+    blockedCount: 0,
+    loopCount: 0,
+    durationMs: 120_000,
+    totalTokens: 210_000,
+    diffFiles: 4,
+    diffInsertions: 300,
+    diffDeletions: 10,
+    testSignal: 'pass',
+    taskType: 'feature',
+    taskMode: 'code'
+  })
+  assert.ok(bloatedFeature.breakdown.tokenPts <= 5)
+
+  // Workspace historical median overrides default baseline when >= 5 runs exist
+  const makeRun = (id: string, tokens: number): EvaluatedRun => ({
+    id,
+    sessionId: null,
+    terminalId: null,
+    agent: 'claude',
+    workspaceId: null,
+    workspaceName: 'Repo',
+    title: 'Fix',
+    taskType: 'bugfix',
+    taskMode: 'code',
+    skillsUsed: [],
+    outcome: 'success',
+    firstPass: true,
+    reworkCount: 0,
+    blockedCount: 0,
+    toolCallCount: 2,
+    loopCount: 0,
+    durationMs: 60_000,
+    totalTokens: tokens,
+    diffFiles: 1,
+    diffInsertions: 5,
+    diffDeletions: 2,
+    testSignal: 'pass',
+    autoScore: 4.5,
+    finalScore: 4.5,
+    userVote: null,
+    reasons: [],
+    startedAt: 1000,
+    finishedAt: 61_000
+  })
+  const medians = computeWorkspaceTokenMedians([
+    makeRun('1', 10_000),
+    makeRun('2', 20_000),
+    makeRun('3', 25_000),
+    makeRun('4', 30_000),
+    makeRun('5', 90_000)
+  ])
+  assert.equal(medians.get('code:bugfix'), 25_000)
+
+  // Real Tier-2 breakdown is preserved when DeepEval is present (no fake interpolation!)
+  const withDeepEval = computeAutoScore({
+    outcome: 'success',
+    firstPass: false,
+    reworkCount: 1,
+    blockedCount: 0,
+    loopCount: 1,
+    durationMs: 1_200_000,
+    totalTokens: 150_000,
+    diffFiles: 1,
+    diffInsertions: 10,
+    diffDeletions: 5,
+    testSignal: 'pass',
+    taskType: 'bugfix',
+    taskMode: 'code',
+    deepEval: {
+      score01: 0.95,
+      stars: 4.8,
+      reason: 'Good final result',
+      metric: 'DeepEval 3D GEval',
+      evaluatedAt: 1000
+    }
+  })
+  assert.equal(withDeepEval.breakdown.tier3Stars, 4.8)
+  assert.ok((withDeepEval.breakdown.tier2Stars ?? 5) < 4.0)
+  assert.equal(withDeepEval.breakdown.speedPts, 6)
+  assert.ok(withDeepEval.score < 4.8)
+})
+
+test('P3.1: Calibration store extracts divergence cases, injects few-shot examples, and computes Judge-User Alignment + bounded offset', async () => {
+  const makeVotedRun = (
+    idx: number,
+    autoScore: number,
+    vote: 'up' | 'down',
+    withDeepEval = true
+  ): EvaluatedRun => ({
+    id: `cal_run_${idx}`,
+    sessionId: null,
+    terminalId: null,
+    agent: 'codex',
+    workspaceId: null,
+    workspaceName: 'Repo',
+    title: `Bugfix task #${idx}`,
+    taskType: 'bugfix',
+    taskMode: 'code',
+    skillsUsed: [],
+    outcome: 'success',
+    firstPass: true,
+    reworkCount: 0,
+    blockedCount: 0,
+    toolCallCount: 3,
+    loopCount: 0,
+    durationMs: 60_000,
+    totalTokens: 20_000,
+    diffFiles: 1,
+    diffInsertions: 10,
+    diffDeletions: 3,
+    testSignal: 'pass',
+    autoScore,
+    finalScore: autoScore,
+    confidence: 'verified',
+    userVote: vote,
+    userFeedback: {
+      vote,
+      tags: vote === 'down' ? ['ungrounded_claim'] : [],
+      votedAt: 1000 + idx
+    },
+    ...(withDeepEval
+      ? {
+          deepEval: {
+            score01: (autoScore - 1) / 4,
+            stars: autoScore,
+            reason: 'Judge note',
+            metric: 'DeepEval 3D GEval',
+            evaluatedAt: 1000
+          }
+        }
+      : {}),
+    reasons: [],
+    startedAt: 1000,
+    finishedAt: 61_000 + idx
+  })
+
+  // 10 runs where Judge scored 4.4★ but user voted 'down' -> alignment=0%, bounded offset=-0.4★
+  const runs = Array.from({ length: 10 }, (_, i) => makeVotedRun(i, 4.4, 'down'))
+  const cases = extractCalibrationCases(runs, 8)
+  assert.equal(cases.length, 8)
+  assert.ok(cases[0].summary.includes('Bịa/chưa kiểm chứng'))
+
+  const picked = selectCalibrationExamplesForRun(
+    cases,
+    { runId: 'cal_run_0', taskType: 'bugfix', taskMode: 'code' },
+    3
+  )
+  assert.equal(picked.length, 3)
+  assert.equal(picked.some((p) => p.runId === 'cal_run_0'), false)
+
+  const metrics = computeJudgeAlignmentMetrics(runs, cases.length)
+  assert.equal(metrics.sampleCount, 10)
+  assert.equal(metrics.agreementRate, 0)
+  assert.equal(metrics.mae, 2.4)
+  assert.equal(metrics.offsetsByTask?.bugfix, -0.4)
+
+  // Below 10 votes, offsetsByTask must NOT be activated
+  const smallMetrics = computeJudgeAlignmentMetrics(runs.slice(0, 5), 5)
+  assert.equal(smallMetrics.offsetsByTask, undefined)
+
+  // Verify worker injects calibration examples into runDeepEval
+  let capturedExamples: readonly CalibrationCase[] | undefined
+  const host = mockHost({
+    storage: {
+      'eval.runs.v1': runs.slice(0, 2),
+      'eval.calibration.v1': cases.slice(0, 3)
+    },
+    secrets: {
+      'deepeval:apiKey:gemini': 'AIzaSyCalTest'
+    }
+  })
+  const worker = await mountWorker(
+    {
+      default: createWorker({
+        detectDeepEval: async () => ({
+          pythonAvailable: true,
+          pythonVersion: 'Python 3.14.4',
+          deepevalInstalled: true
+        }),
+        runDeepEval: async (params) => {
+          capturedExamples = params.calibrationExamples
+          return {
+            score01: 0.75,
+            stars: 4.0,
+            reason: 'Calibrated judge result',
+            metric: 'DeepEval 3D GEval',
+            evaluatedAt: 2000
+          }
+        }
+      })
+    },
+    { host }
+  )
+
+  await worker.request('eval.runDeepEval', { runId: 'cal_run_0' })
+  assert.ok(capturedExamples && capturedExamples.length >= 1)
+  assert.equal(capturedExamples.some((c) => c.runId === 'cal_run_0'), false)
   await worker.deactivate()
 })

@@ -271,3 +271,101 @@ test('panel renders 3D DeepEval dimensions, redFlags, Anti-Tamper, Hard Ceiling,
 
   await panel.unmount()
 })
+
+test('panel renders P2 trajectory/tier2 breakdown and P3 feedback reason tags + Judge alignment', async () => {
+  let lastVotePayload: { runId: string; vote: string | null; tags?: string[] } | null = null
+  const p23Snapshot: EvalSnapshot = {
+    ...SAMPLE_SNAPSHOT,
+    alignment: {
+      sampleCount: 12,
+      agreementRate: 83,
+      mae: 0.45,
+      calibrationCaseCount: 3,
+      offsetsByTask: { bugfix: -0.2 }
+    },
+    runs: [
+      {
+        ...SAMPLE_SNAPSHOT.runs[0],
+        id: 'r_p23',
+        title: 'Debug trajectory & calibration',
+        userVote: 'down',
+        userFeedback: {
+          vote: 'down',
+          tags: ['ungrounded_claim'],
+          votedAt: 1700000000000
+        },
+        trajectory: {
+          totalToolCalls: 5,
+          successfulToolCalls: 3,
+          failedToolCalls: 2,
+          toolSuccessRate: 0.6,
+          errorLoopCount: 2,
+          oscillationLoopCount: 1,
+          repeatedErrorCount: 1,
+          editedWithoutReadCount: 1,
+          editedAfterLastVerify: true
+        },
+        breakdown: {
+          outcomePts: 32,
+          cleanlinessPts: 14,
+          tokenPts: 17,
+          speedPts: 15,
+          total100: 78,
+          voteDelta: -0.8,
+          tokenBaseline: 40_000,
+          tokenRatio: 0.75,
+          tier2Stars: 4.1,
+          tier3Stars: 4.5
+        },
+        deepEval: {
+          score01: 0.88,
+          stars: 4.5,
+          reason: 'Chấm 3 trục đầy đủ',
+          metric: 'DeepEval 3D GEval',
+          evaluatedAt: 1700000000000,
+          judgeProvider: 'gemini',
+          judgeModel: 'gemini-3.5-flash-lite',
+          crossFamily: true
+        }
+      }
+    ]
+  }
+
+  const host = mockHost({
+    requests: {
+      'eval.getSnapshot': p23Snapshot,
+      'eval.voteRun': (input) => {
+        lastVotePayload = input
+        return p23Snapshot
+      }
+    }
+  })
+
+  const panel = await mount(panelModule, { host })
+  await panel.settled()
+  assert.deepEqual(panel.errors, [])
+
+  await panel.select({ type: 'Tabs' }, 'sessions')
+  assert.ok(panel.find({ text: 'Sửa sau verify' }))
+  assert.ok(panel.find({ text: 'Lặp lỗi (2)' }))
+
+  // Clicking a quick reason tag sends eval.voteRun with toggled tags
+  await panel.press({ type: 'Button', text: 'Làm hỏng test' })
+  assert.deepEqual(lastVotePayload, {
+    runId: 'r_p23',
+    vote: 'down',
+    tags: ['ungrounded_claim', 'broke_tests']
+  })
+
+  // Open details to verify real Tier-2 + Tier-3 breakdown & Trajectory metrics
+  await panel.toggle({ type: 'Collapsible', label: 'Xem lý do chấm điểm & Chỉnh sửa' })
+  assert.ok(panel.find({ text: /4\.1★.*KQ 32\/40/ }))
+  assert.ok(panel.find({ text: /3\/5 tool OK/ }))
+  assert.ok(panel.find({ text: /0\.75x mốc 40k/ }))
+
+  // Open DeepEval settings to verify Judge-User Alignment display
+  await panel.toggle({ type: 'Collapsible', label: /DeepEval: Sẵn sàng/ })
+  assert.ok(panel.find({ text: /83% khớp.*MAE 0\.45★/ }))
+
+  await panel.unmount()
+})

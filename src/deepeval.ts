@@ -10,13 +10,17 @@ import {
 } from './git'
 import {
   DEFAULT_DEEPEVAL_MODELS,
+  FEEDBACK_TAG_LABELS,
+  type CalibrationCase,
   type DeepEvalDimensionScore,
   type DeepEvalDimensions,
   type DeepEvalProvider,
   type DeepEvalResult,
   type EvaluatedRun,
-  type ModelFamily
+  type ModelFamily,
+  type TrajectorySummary
 } from './protocol'
+import { extractTrajectoryFromTranscript } from './trajectory'
 
 export type DeepEvalEnvProbe = {
   pythonAvailable: boolean
@@ -31,6 +35,7 @@ export type RunDeepEvalParams = {
   apiKey: string
   crossFamily?: boolean
   biasWarning?: string | null
+  calibrationExamples?: readonly CalibrationCase[]
   now?: number
 }
 
@@ -530,6 +535,27 @@ export function readTranscriptExcerptForEval(sessionId: string | null): string {
 }
 
 /**
+ * Extracts offline TrajectorySummary from local Antigravity, Codex, or Claude session transcript.
+ * Formula: Locate transcript by sessionId and run extractTrajectoryFromTranscript.
+ * Warning: Returns null when transcript is unavailable or contains zero tool calls.
+ */
+export function readTranscriptTrajectoryForEval(sessionId: string | null): TrajectorySummary | null {
+  if (!sessionId) return null
+  const transcriptPath =
+    findAntigravityTranscriptFile(sessionId) ??
+    findCodexRolloutFile(sessionId) ??
+    findClaudeTranscriptFile(sessionId)
+  if (!transcriptPath) return null
+  try {
+    const raw = readFileSync(transcriptPath, 'utf8')
+    const summary = extractTrajectoryFromTranscript(raw)
+    return summary.totalToolCalls > 0 ? summary : null
+  } catch {
+    return null
+  }
+}
+
+/**
  * Assembles the complete bounded evidence packet (prompt + diff patch + command logs + final output) for DeepEval.
  * Formula: Combine persisted run telemetry with on-demand transcript evidence without duplicating sections.
  * Warning: Every section is capped to keep judge latency low and avoid context overflow.
@@ -633,6 +659,15 @@ export async function executeDeepEvalForRun(params: RunDeepEvalParams): Promise<
 
   const payload = JSON.stringify({
     ...evidence,
+    calibrationExamples: (params.calibrationExamples ?? []).slice(0, 3).map((c) => ({
+      taskType: c.taskType,
+      taskMode: c.taskMode,
+      title: c.title,
+      judgeStars: c.judgeStars,
+      userVote: c.userVote,
+      tags: c.tags.map((t) => FEEDBACK_TAG_LABELS[t]),
+      summary: c.summary
+    })),
     provider: params.provider,
     model: params.model
   })

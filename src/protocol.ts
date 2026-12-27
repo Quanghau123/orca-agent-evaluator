@@ -42,6 +42,55 @@ export type HardCeilingInfo = {
   reason: string
 }
 
+export type TrajectorySummary = {
+  totalToolCalls: number
+  successfulToolCalls: number
+  failedToolCalls: number
+  toolSuccessRate: number | null
+  errorLoopCount: number
+  oscillationLoopCount: number
+  repeatedErrorCount: number
+  editedWithoutReadCount: number
+  editedAfterLastVerify: boolean
+}
+
+export type FeedbackReasonTag =
+  | 'wrong_requirement'
+  | 'ungrounded_claim'
+  | 'dirty_diff'
+  | 'error_loop_slow'
+  | 'broke_tests'
+
+export type UserFeedback = {
+  vote: UserVote
+  tags?: FeedbackReasonTag[]
+  note?: string
+  votedAt: number
+}
+
+export type CalibrationCase = {
+  id: string
+  runId: string
+  taskType: TaskType
+  taskMode: TaskMode
+  agent: string
+  title: string
+  judgeStars: number
+  userVote: 'up' | 'down'
+  tags: FeedbackReasonTag[]
+  note?: string
+  summary: string
+  createdAt: number
+}
+
+export type JudgeAlignmentMetrics = {
+  sampleCount: number
+  agreementRate: number | null
+  mae: number | null
+  calibrationCaseCount: number
+  offsetsByTask?: Partial<Record<TaskType, number>>
+}
+
 export type DeepEvalDimensionScore = {
   score01: number
   reason: string
@@ -93,6 +142,11 @@ export type ScoreBreakdown = {
   speedPts: number
   total100: number
   voteDelta: number
+  tokenBaseline?: number
+  tokenRatio?: number | null
+  tier2Stars?: number
+  tier3Stars?: number | null
+  calibrationOffset?: number
 }
 
 export type EvaluatedRun = {
@@ -112,6 +166,7 @@ export type EvaluatedRun = {
   blockedCount: number
   toolCallCount: number
   loopCount: number
+  trajectory?: TrajectorySummary
   durationMs: number
   totalTokens: number
   diffFiles: number
@@ -131,6 +186,7 @@ export type EvaluatedRun = {
   finalScore: number
   confidence?: ConfidenceLevel
   userVote: UserVote
+  userFeedback?: UserFeedback
   deepEval?: DeepEvalResult
   breakdown?: ScoreBreakdown
   reasons: string[]
@@ -202,6 +258,7 @@ export type EvalSnapshot = {
   topSkill: string | null
   activeAgentsCount: number
   deepEvalStatus?: DeepEvalConfigStatus
+  alignment?: JudgeAlignmentMetrics
   runs: EvaluatedRun[]
   matrix: AgentMatrixRow[]
   skills: SkillImpactRow[]
@@ -223,6 +280,22 @@ export const TASK_MODE_LABELS: Record<TaskMode, string> = {
   code: 'Code (Sửa mã)',
   qa: 'Q&A (Chỉ đọc)'
 }
+
+export const FEEDBACK_TAG_LABELS: Record<FeedbackReasonTag, string> = {
+  wrong_requirement: 'Sai yêu cầu',
+  ungrounded_claim: 'Bịa/chưa kiểm chứng',
+  dirty_diff: 'Sửa thừa/bẩn diff',
+  error_loop_slow: 'Lặp lỗi/chậm',
+  broke_tests: 'Làm hỏng test'
+}
+
+export const ALL_FEEDBACK_TAGS: readonly FeedbackReasonTag[] = [
+  'wrong_requirement',
+  'ungrounded_claim',
+  'dirty_diff',
+  'error_loop_slow',
+  'broke_tests'
+]
 
 export const ALL_TASK_TYPES: readonly TaskType[] = [
   'bugfix',
@@ -249,7 +322,15 @@ declare module 'orca' {
   interface PluginRequests {
     'eval.getSnapshot': { output: EvalSnapshot }
     'eval.syncSessions': { output: EvalSnapshot }
-    'eval.voteRun': { input: { runId: string; vote: UserVote }; output: EvalSnapshot }
+    'eval.voteRun': {
+      input: {
+        runId: string
+        vote: UserVote
+        tags?: FeedbackReasonTag[]
+        note?: string
+      }
+      output: EvalSnapshot
+    }
     'eval.overrideTaskType': { input: { runId: string; taskType: TaskType }; output: EvalSnapshot }
     'eval.overrideTaskMode': { input: { runId: string; taskMode: TaskMode }; output: EvalSnapshot }
     'eval.saveDeepEvalConfig': {

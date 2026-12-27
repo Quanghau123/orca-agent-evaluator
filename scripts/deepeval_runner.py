@@ -304,6 +304,7 @@ def main() -> int:
     command_logs = str(payload.get("commandLogs") or "").strip()
     final_output = str(payload.get("finalOutput") or "").strip()
     trace_excerpt = str(payload.get("traceExcerpt") or task_title).strip()
+    calibration_examples = payload.get("calibrationExamples") or []
 
     anti_tamper_text = (
         "; ".join(str(x) for x in anti_tamper_flags)
@@ -323,6 +324,23 @@ def main() -> int:
         prompt_context += f"\n=== GIT DIFF PATCH (TRÍCH ĐOẠN) ===\n{diff_patch}\n"
     if command_logs:
         prompt_context += f"\n=== COMMAND & TOOL LOGS ===\n{command_logs}\n"
+    if isinstance(calibration_examples, list) and calibration_examples:
+        cal_lines = []
+        for ex in calibration_examples[:3]:
+            if not isinstance(ex, dict):
+                continue
+            ex_summary = str(ex.get("summary") or "").strip()
+            ex_title = str(ex.get("title") or "").strip()
+            ex_type = str(ex.get("taskType") or "").strip()
+            if ex_summary:
+                cal_lines.append(f"- [{ex_type}] {ex_title}: {ex_summary}")
+        if cal_lines:
+            prompt_context += (
+                "\n=== CALIBRATION EXAMPLES (TIÊU CHUẨN ĐÁNH GIÁ CỦA NGƯỜI DÙNG) ===\n"
+                "Hãy tham khảo các ví dụ hiệu chuẩn trước đây của dự án này để chấm sát kỳ vọng thực tế:\n"
+                + "\n".join(cal_lines)
+                + "\n"
+            )
 
     actual_output_text = (
         f"=== KẾT LUẬN CUỐI CỦA AGENT (FINAL OUTPUT) ===\n{final_output}\n\n"

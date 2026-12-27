@@ -1,5 +1,10 @@
 import type { JsonValue, OrcaWorkerApi } from 'orca/worker'
 import {
+  computeJudgeAlignmentMetrics,
+  extractCalibrationCases,
+  selectCalibrationExamplesForRun
+} from './calibration'
+import {
   classifyTaskMode,
   classifyTaskType,
   detectVerificationSignals,
@@ -15,6 +20,7 @@ import {
   detectDeepEvalEnvironment,
   detectProviderFromApiKey,
   executeDeepEvalForRun,
+  readTranscriptTrajectoryForEval,
   selectCrossFamilyJudge,
   type DeepEvalEnvProbe,
   type RunDeepEvalParams
@@ -33,30 +39,48 @@ import {
 } from './git'
 import {
   ALL_DEEPEVAL_PROVIDERS,
+  ALL_FEEDBACK_TAGS,
   DEFAULT_DEEPEVAL_MODELS,
   type AntiTamperFlag,
   type BuildSignal,
+  type CalibrationCase,
   type DeepEvalConfigStatus,
   type DeepEvalProvider,
   type DeepEvalResult,
   type EvalOutcome,
   type EvalSnapshot,
   type EvaluatedRun,
+  type FeedbackReasonTag,
   type ProviderKeyStatus,
   type TaskMode,
   type TaskType,
+  type TrajectorySummary,
+  type UserFeedback,
   type UserVote
 } from './protocol'
-import { applyUserVote, buildEvalSnapshot, computeAutoScore, resolveConfidence } from './scoring'
+import {
+  applyUserVote,
+  buildEvalSnapshot,
+  computeAutoScore,
+  computeWorkspaceTokenMedians,
+  resolveConfidence,
+  resolveTokenBaseline
+} from './scoring'
+import { analyzeTrajectory, classifyToolEvent, type ToolEvent } from './trajectory'
 
 const STORAGE_RUNS_KEY = 'eval.runs.v1'
 const STORAGE_SYNC_TS_KEY = 'eval.lastSyncedAt.v1'
 const STORAGE_DEEPEVAL_CFG_KEY = 'eval.deepeval.v1'
+const STORAGE_CALIBRATION_KEY = 'eval.calibration.v1'
 const SECRET_DEEPEVAL_KEY_PREFIX = 'deepeval:apiKey:'
 const REWORK_WINDOW_MS = 10 * 60_000
 const MAX_HISTORY_DURATION_MS = 2 * 60 * 60_000
 const MAX_STORED_RUNS = 200
 const MAX_EVIDENCE_RUNS = 30
+const MAX_CALIBRATION_CASES = 8
+const MAX_TRACE_TOOL_EVENTS = 120
+
+const VALID_FEEDBACK_TAG_SET = new Set<string>(ALL_FEEDBACK_TAGS)
 
 type ActiveTrace = {
   traceId: string
@@ -79,6 +103,7 @@ type ActiveTrace = {
   lastToolSignature: string | null
   consecutiveSameTool: number
   toolLogEntries: string[]
+  toolEvents: ToolEvent[]
   baseline: GitBaseline
 }
 
@@ -91,6 +116,7 @@ export type WorkerDeps = {
   ) => Promise<GitAfterSnapshot>
   readSessionSkills?: (sessionId: string) => string[]
   readSessionRealTitle?: (sessionId: string) => string | null
+  readSessionTrajectory?: (sessionId: string | null) => TrajectorySummary | null
   detectDeepEval?: () => Promise<DeepEvalEnvProbe>
   runDeepEval?: (params: RunDeepEvalParams) => Promise<DeepEvalResult>
   now?: () => number
@@ -151,6 +177,54 @@ function normalizeAntiTamperFlags(raw: unknown): AntiTamperFlag[] | undefined {
   return valid
 }
 
+function normalizeFeedbackTags(raw: unknown): FeedbackReasonTag[] {
+  if (!Array.isArray(raw)) return []
+  const out: FeedbackReasonTag[] = []
+  for (const item of raw) {
+    if (typeof item === 'string' && VALID_FEEDBACK_TAG_SET.has(item)) {
+      const tag = item as FeedbackReasonTag
+      if (!out.includes(tag)) out.push(tag)
+    }
+  }
+  return out
+}
+
+function normalizeUserFeedback(raw: unknown): UserFeedback | undefined {
+  if (typeof raw !== 'object' || raw === null) return undefined
+  const rec = raw as Record<string, unknown>
+  const vote: UserVote = rec.vote === 'up' || rec.vote === 'down' ? rec.vote : null
+  if (!vote) return undefined
+  const tags = normalizeFeedbackTags(rec.tags)
+  const note = typeof rec.note === 'string' && rec.note.trim() ? rec.note.trim().slice(0, 200) : ''
+  const votedAt = typeof rec.votedAt === 'number' ? rec.votedAt : 0
+  return {
+    vote,
+    ...(tags.length > 0 ? { tags } : {}),
+    ...(note ? { note } : {}),
+    votedAt
+  }
+}
+
+function normalizeTrajectory(raw: unknown): TrajectorySummary | undefined {
+  if (typeof raw !== 'object' || raw === null) return undefined
+  const rec = raw as Record<string, unknown>
+  if (typeof rec.totalToolCalls !== 'number') return undefined
+  return {
+    totalToolCalls: rec.totalToolCalls,
+    successfulToolCalls:
+      typeof rec.successfulToolCalls === 'number' ? rec.successfulToolCalls : rec.totalToolCalls,
+    failedToolCalls: typeof rec.failedToolCalls === 'number' ? rec.failedToolCalls : 0,
+    toolSuccessRate: typeof rec.toolSuccessRate === 'number' ? rec.toolSuccessRate : null,
+    errorLoopCount: typeof rec.errorLoopCount === 'number' ? rec.errorLoopCount : 0,
+    oscillationLoopCount:
+      typeof rec.oscillationLoopCount === 'number' ? rec.oscillationLoopCount : 0,
+    repeatedErrorCount: typeof rec.repeatedErrorCount === 'number' ? rec.repeatedErrorCount : 0,
+    editedWithoutReadCount:
+      typeof rec.editedWithoutReadCount === 'number' ? rec.editedWithoutReadCount : 0,
+    editedAfterLastVerify: Boolean(rec.editedAfterLastVerify)
+  }
+}
+
 function normalizeStoredRun(raw: unknown): EvaluatedRun | null {
   if (typeof raw !== 'object' || raw === null) return null
   const r = raw as Partial<EvaluatedRun>
@@ -164,6 +238,8 @@ function normalizeStoredRun(raw: unknown): EvaluatedRun | null {
   const buildSignal: BuildSignal =
     r.buildSignal === 'pass' || r.buildSignal === 'fail' ? r.buildSignal : 'unknown'
   const antiTamperFlags = normalizeAntiTamperFlags(r.antiTamperFlags)
+  const trajectory = normalizeTrajectory(r.trajectory)
+  const userFeedback = normalizeUserFeedback(r.userFeedback)
 
   return {
     id: r.id,
@@ -199,6 +275,7 @@ function normalizeStoredRun(raw: unknown): EvaluatedRun | null {
     blockedCount: typeof r.blockedCount === 'number' ? r.blockedCount : 0,
     toolCallCount: typeof r.toolCallCount === 'number' ? r.toolCallCount : 0,
     loopCount: typeof r.loopCount === 'number' ? r.loopCount : 0,
+    ...(trajectory ? { trajectory } : {}),
     durationMs: typeof r.durationMs === 'number' ? r.durationMs : 0,
     totalTokens: typeof r.totalTokens === 'number' ? r.totalTokens : 0,
     diffFiles,
@@ -231,6 +308,7 @@ function normalizeStoredRun(raw: unknown): EvaluatedRun | null {
       ? { confidence: r.confidence }
       : {}),
     userVote: r.userVote === 'up' || r.userVote === 'down' ? r.userVote : null,
+    ...(userFeedback ? { userFeedback } : {}),
     ...(r.deepEval ? { deepEval: r.deepEval } : {}),
     ...(r.breakdown ? { breakdown: r.breakdown } : {}),
     reasons: Array.isArray(r.reasons)
@@ -253,11 +331,31 @@ async function saveStoredRuns(orca: OrcaWorkerApi, runs: readonly EvaluatedRun[]
     .slice(0, MAX_STORED_RUNS)
     .map((run, idx) => {
       if (idx < MAX_EVIDENCE_RUNS) return run
-      // Keep storage lightweight by dropping heavy evidence blobs on older historical entries.
       const { diffPatchExcerpt: _p, commandLogs: _c, ...slim } = run
       return slim
     })
   await orca.storage.set(STORAGE_RUNS_KEY, bounded as unknown as JsonValue)
+}
+
+async function readStoredCalibrationCases(orca: OrcaWorkerApi): Promise<CalibrationCase[]> {
+  const raw = await orca.storage.get(STORAGE_CALIBRATION_KEY)
+  if (!Array.isArray(raw)) return []
+  return raw.filter(
+    (item): item is CalibrationCase =>
+      typeof item === 'object' &&
+      item !== null &&
+      typeof (item as { id?: unknown }).id === 'string' &&
+      typeof (item as { summary?: unknown }).summary === 'string'
+  )
+}
+
+async function syncCalibrationStore(
+  orca: OrcaWorkerApi,
+  runs: readonly EvaluatedRun[]
+): Promise<CalibrationCase[]> {
+  const cases = extractCalibrationCases(runs, MAX_CALIBRATION_CASES)
+  await orca.storage.set(STORAGE_CALIBRATION_KEY, cases as unknown as JsonValue)
+  return cases
 }
 
 function isCarryOverPlaceholder(title: string): boolean {
@@ -291,16 +389,26 @@ function mapHostOutcome(raw: string | undefined): EvalOutcome {
   return 'unknown'
 }
 
-function rescoreRun(run: EvaluatedRun): EvaluatedRun {
-  const taskMode: TaskMode = run.taskMode ?? classifyTaskMode(run.fullPrompt ?? run.title, { diffFiles: run.diffFiles })
+function rescoreRun(
+  run: EvaluatedRun,
+  context?: {
+    tokenMedians?: ReadonlyMap<string, number>
+    offsetsByTask?: Partial<Record<TaskType, number>>
+  }
+): EvaluatedRun {
+  const taskMode: TaskMode =
+    run.taskMode ?? classifyTaskMode(run.fullPrompt ?? run.title, { diffFiles: run.diffFiles })
   const buildSignal: BuildSignal = run.buildSignal ?? 'unknown'
   const antiTamperFlags = run.antiTamperFlags ?? []
+  const tokenBaseline = resolveTokenBaseline(run.taskType, taskMode, context?.tokenMedians)
+  const calibrationOffset = context?.offsetsByTask?.[run.taskType] ?? 0
+
   const scored = computeAutoScore({
     outcome: run.outcome,
     firstPass: run.firstPass,
     reworkCount: run.reworkCount,
     blockedCount: run.blockedCount,
-    loopCount: run.loopCount,
+    loopCount: Math.max(run.loopCount, run.trajectory?.errorLoopCount ?? 0),
     durationMs: run.durationMs,
     totalTokens: run.totalTokens,
     diffFiles: run.diffFiles,
@@ -308,8 +416,12 @@ function rescoreRun(run: EvaluatedRun): EvaluatedRun {
     diffDeletions: run.diffDeletions,
     testSignal: run.testSignal,
     buildSignal,
+    taskType: run.taskType,
     taskMode,
     antiTamperFlags,
+    trajectory: run.trajectory,
+    tokenBaseline,
+    calibrationOffset,
     deepEval: run.deepEval
   })
   const confidence = resolveConfidence({
@@ -336,14 +448,17 @@ function rescoreRun(run: EvaluatedRun): EvaluatedRun {
     confidence
   })
   const finalScore = applyUserVote(scored.score, run.userVote, ceilingForVote?.cap)
+  const ceilingApplied = ceilingForVote ?? scored.ceilingApplied
+
+  const { ceilingApplied: _prevCeil, ...baseRun } = run
   return {
-    ...run,
+    ...baseRun,
     taskMode,
     buildSignal,
     autoScore: scored.score,
     finalScore,
     confidence,
-    ceilingApplied: ceilingForVote ?? scored.ceilingApplied,
+    ...(ceilingApplied ? { ceilingApplied } : { ceilingApplied: null }),
     breakdown: scored.breakdown,
     reasons: run.deepEval
       ? scored.reasons
@@ -355,7 +470,7 @@ function rescoreRun(run: EvaluatedRun): EvaluatedRun {
 
 /**
  * Creates the Agent Evaluator worker with injectable git/clock/DeepEval deps for deterministic testing.
- * Formula: Observe prompt/tool hooks + agent status events, run Tier-1 gates & diff capture, and route Cross-Family DeepEval.
+ * Formula: Observe prompt/tool hooks + status events, run Tier-1 gates, Tier-2 trajectory & efficiency, and Tier-3 Cross-Family DeepEval with calibration loop.
  * Warning: Hooks always pass through immediately via next() so agent execution is never blocked.
  */
 export function createWorker(deps: WorkerDeps = {}) {
@@ -391,6 +506,7 @@ export function createWorker(deps: WorkerDeps = {}) {
 
   const getSessionSkills = deps.readSessionSkills ?? readSkillsFromLocalSessionTranscript
   const getSessionRealTitle = deps.readSessionRealTitle ?? readCodexRealTitle
+  const getSessionTrajectory = deps.readSessionTrajectory ?? readTranscriptTrajectoryForEval
   const probeDeepEval = deps.detectDeepEval ?? detectDeepEvalEnvironment
   const execDeepEval = deps.runDeepEval ?? executeDeepEvalForRun
   const now = deps.now ?? (() => Date.now())
@@ -400,6 +516,7 @@ export function createWorker(deps: WorkerDeps = {}) {
     let lastSyncedAt: number | null = null
     const tracesByTerminalId = new Map<string, ActiveTrace>()
     const tracesByPaneKey = new Map<string, ActiveTrace>()
+    const lastSessionByTerminalId = new Map<string, string>()
     const workspaceMetaById = new Map<string, { name: string; path: string }>()
 
     const refreshWorkspaceCache = async (): Promise<void> => {
@@ -521,17 +638,20 @@ export function createWorker(deps: WorkerDeps = {}) {
     }
 
     const buildAndSyncUi = async (): Promise<EvalSnapshot> => {
-      const [runs, rawSyncTs, deepEvalStatus] = await Promise.all([
+      const [runs, rawSyncTs, deepEvalStatus, calibrationCases] = await Promise.all([
         readStoredRuns(orca),
         orca.storage.get(STORAGE_SYNC_TS_KEY),
-        getDeepEvalStatus()
+        getDeepEvalStatus(),
+        readStoredCalibrationCases(orca)
       ])
       if (typeof rawSyncTs === 'number') {
         lastSyncedAt = rawSyncTs
       }
-      const snapshot = {
+      const alignment = computeJudgeAlignmentMetrics(runs, calibrationCases.length)
+      const snapshot: EvalSnapshot = {
         ...buildEvalSnapshot(runs, { lastSyncedAt, lastNotice }),
-        deepEvalStatus
+        deepEvalStatus,
+        alignment
       }
       orca.panels.post('eval.snapshot', snapshot)
       await updateStatusBar(snapshot)
@@ -604,7 +724,6 @@ export function createWorker(deps: WorkerDeps = {}) {
               sess.createdAt !== null && sess.updatedAt >= sess.createdAt
                 ? sess.updatedAt - sess.createdAt
                 : 0
-            // Ignore multi-day idle chat lifetimes when estimating single-turn run speed.
             const durationMs = rawDuration <= MAX_HISTORY_DURATION_MS ? rawDuration : 0
             const taskType = classifyTaskType(cleanTitle)
             const taskMode = classifyTaskMode(cleanTitle)
@@ -614,12 +733,13 @@ export function createWorker(deps: WorkerDeps = {}) {
                 ...getSessionSkills(sess.sessionId)
               ])
             )
+            const offlineTrajectory = getSessionTrajectory(sess.sessionId)
             const { score, confidence, reasons, breakdown, ceilingApplied } = computeAutoScore({
               outcome: 'unconfirmed',
               firstPass: true,
               reworkCount: 0,
               blockedCount: 0,
-              loopCount: 0,
+              loopCount: offlineTrajectory?.errorLoopCount ?? 0,
               durationMs,
               totalTokens: sess.totalTokens,
               diffFiles: 0,
@@ -627,7 +747,9 @@ export function createWorker(deps: WorkerDeps = {}) {
               diffDeletions: 0,
               testSignal: 'unknown',
               buildSignal: 'unknown',
-              taskMode
+              taskType,
+              taskMode,
+              trajectory: offlineTrajectory ?? undefined
             })
 
             const wsName = sess.workspaceId
@@ -649,8 +771,9 @@ export function createWorker(deps: WorkerDeps = {}) {
               firstPass: true,
               reworkCount: 0,
               blockedCount: 0,
-              toolCallCount: 0,
-              loopCount: 0,
+              toolCallCount: offlineTrajectory?.totalToolCalls ?? 0,
+              loopCount: offlineTrajectory?.errorLoopCount ?? 0,
+              ...(offlineTrajectory ? { trajectory: offlineTrajectory } : {}),
               durationMs,
               totalTokens: sess.totalTokens,
               diffFiles: 0,
@@ -676,7 +799,10 @@ export function createWorker(deps: WorkerDeps = {}) {
         }
       }
 
-      // Re-calibrate stored runs & enforce current Tier-1 Hard Ceilings.
+      const tokenMedians = computeWorkspaceTokenMedians(updatedRuns)
+      const alignment = computeJudgeAlignmentMetrics(updatedRuns, 0)
+
+      // Re-calibrate stored runs & enforce current Tier-1/2/3 rules.
       for (let i = 0; i < updatedRuns.length; i += 1) {
         const cur = updatedRuns[i]
         let changed = false
@@ -690,7 +816,9 @@ export function createWorker(deps: WorkerDeps = {}) {
         }
         let nextTitle = cur.title
         let nextTaskType = cur.taskType
-        let nextTaskMode = cur.taskMode ?? classifyTaskMode(cur.fullPrompt ?? cur.title, { diffFiles: cur.diffFiles })
+        let nextTaskMode =
+          cur.taskMode ??
+          classifyTaskMode(cur.fullPrompt ?? cur.title, { diffFiles: cur.diffFiles })
         if (isCarryOverPlaceholder(cur.title)) {
           const real = cur.sessionId ? getSessionRealTitle(cur.sessionId) : null
           nextTitle = real ?? 'Phiên nối tiếp (Carry-over)'
@@ -715,22 +843,36 @@ export function createWorker(deps: WorkerDeps = {}) {
           }
         }
 
-        const rescored = rescoreRun({
-          ...cur,
-          agent: nextAgent,
-          title: nextTitle,
-          taskType: nextTaskType,
-          taskMode: nextTaskMode,
-          skillsUsed: nextSkills,
-          durationMs: nextDuration
-        })
+        const nextTrajectory =
+          cur.trajectory ?? (cur.sessionId ? getSessionTrajectory(cur.sessionId) ?? undefined : undefined)
+
+        const rescored = rescoreRun(
+          {
+            ...cur,
+            agent: nextAgent,
+            title: nextTitle,
+            taskType: nextTaskType,
+            taskMode: nextTaskMode,
+            skillsUsed: nextSkills,
+            durationMs: nextDuration,
+            ...(nextTrajectory
+              ? {
+                  trajectory: nextTrajectory,
+                  toolCallCount: Math.max(cur.toolCallCount, nextTrajectory.totalToolCalls),
+                  loopCount: Math.max(cur.loopCount, nextTrajectory.errorLoopCount)
+                }
+              : {})
+          },
+          { tokenMedians, offsetsByTask: alignment.offsetsByTask }
+        )
 
         if (
           changed ||
           cur.autoScore !== rescored.autoScore ||
           cur.finalScore !== rescored.finalScore ||
           cur.confidence !== rescored.confidence ||
-          cur.taskMode !== rescored.taskMode
+          cur.taskMode !== rescored.taskMode ||
+          (!cur.trajectory && Boolean(nextTrajectory))
         ) {
           updatedRuns[i] = rescored
           enrichedCount += 1
@@ -741,6 +883,7 @@ export function createWorker(deps: WorkerDeps = {}) {
       await orca.storage.set(STORAGE_SYNC_TS_KEY, lastSyncedAt)
       if (importedCount > 0 || enrichedCount > 0) {
         await saveStoredRuns(orca, updatedRuns)
+        await syncCalibrationStore(orca, updatedRuns)
         lastNotice = `Đã đồng bộ ${importedCount} phiên mới và cập nhật ${enrichedCount} phiên.`
       } else {
         lastNotice = 'Không có phiên chạy mới nào cần đồng bộ.'
@@ -817,6 +960,7 @@ export function createWorker(deps: WorkerDeps = {}) {
         lastToolSignature: null,
         consecutiveSameTool: 0,
         toolLogEntries: [],
+        toolEvents: [],
         baseline
       }
 
@@ -830,7 +974,12 @@ export function createWorker(deps: WorkerDeps = {}) {
       outcome: EvalOutcome,
       finishedAt: number
     ): Promise<void> => {
-      if (trace.terminalId) tracesByTerminalId.delete(trace.terminalId)
+      if (trace.terminalId) {
+        tracesByTerminalId.delete(trace.terminalId)
+        if (trace.sessionId) {
+          lastSessionByTerminalId.set(trace.terminalId, trace.sessionId)
+        }
+      }
       if (trace.paneKey) tracesByPaneKey.delete(trace.paneKey)
 
       const wsPath = trace.workspaceId ? workspaceMetaById.get(trace.workspaceId)?.path ?? '' : ''
@@ -926,6 +1075,11 @@ export function createWorker(deps: WorkerDeps = {}) {
         }
       }
 
+      const trajectory: TrajectorySummary | null =
+        trace.toolEvents.length > 0
+          ? analyzeTrajectory(trace.toolEvents)
+          : getSessionTrajectory(trace.sessionId)
+
       const taskMode = classifyTaskMode(trace.fullPrompt || trace.title, {
         diffFiles,
         hasWriteTool: trace.hasWriteTool
@@ -936,17 +1090,23 @@ export function createWorker(deps: WorkerDeps = {}) {
         trace.taskType
       )
 
+      const existing = await readStoredRuns(orca)
+      const tokenMedians = computeWorkspaceTokenMedians(existing)
+      const alignment = computeJudgeAlignmentMetrics(existing, 0)
+      const tokenBaseline = resolveTokenBaseline(trace.taskType, taskMode, tokenMedians)
+      const calibrationOffset = alignment.offsetsByTask?.[trace.taskType] ?? 0
+
       const durationMs = Math.max(0, finishedAt - trace.startedAt)
-      // P0.3 fix: never grant firstPass=true on failed/cancelled/interrupted runs.
       const initialFirstPass =
         outcome === 'success' || outcome === 'unconfirmed' || outcome === 'unknown'
+      const effectiveLoopCount = Math.max(trace.loopCount, trajectory?.errorLoopCount ?? 0)
 
       const { score, confidence, reasons, breakdown, ceilingApplied } = computeAutoScore({
         outcome,
         firstPass: initialFirstPass,
         reworkCount: 0,
         blockedCount: trace.blockedCount,
-        loopCount: trace.loopCount,
+        loopCount: effectiveLoopCount,
         durationMs,
         totalTokens,
         diffFiles,
@@ -954,8 +1114,12 @@ export function createWorker(deps: WorkerDeps = {}) {
         diffDeletions,
         testSignal,
         buildSignal,
+        taskType: trace.taskType,
         taskMode,
-        antiTamperFlags
+        antiTamperFlags,
+        trajectory: trajectory ?? undefined,
+        tokenBaseline,
+        calibrationOffset
       })
 
       const mergedCommandLogs = [
@@ -981,8 +1145,9 @@ export function createWorker(deps: WorkerDeps = {}) {
         firstPass: initialFirstPass,
         reworkCount: 0,
         blockedCount: trace.blockedCount,
-        toolCallCount: trace.toolCallCount,
-        loopCount: trace.loopCount,
+        toolCallCount: Math.max(trace.toolCallCount, trajectory?.totalToolCalls ?? 0),
+        loopCount: effectiveLoopCount,
+        ...(trajectory ? { trajectory } : {}),
         durationMs,
         totalTokens,
         diffFiles,
@@ -1010,34 +1175,48 @@ export function createWorker(deps: WorkerDeps = {}) {
         finishedAt
       }
 
-      const existing = await readStoredRuns(orca)
       const filtered = run.sessionId
         ? existing.filter((r) => r.sessionId !== run.sessionId)
         : existing
-      await saveStoredRuns(orca, [run, ...filtered])
+      const nextRuns = [run, ...filtered]
+      await saveStoredRuns(orca, nextRuns)
       lastNotice = `Đã chấm ${run.agent} (${run.finalScore}★) cho task "${run.title}".`
       await buildAndSyncUi()
     }
 
-    // Never block user/agent prompts; observe prompt metadata & rework signals passively.
+    // Never block user/agent prompts; observe prompt metadata & improved rework matching passively.
     orca.hooks.on('agent.prompt.before', async (event, next) => {
       const promptTs = now()
       const existingRuns = await readStoredRuns(orca)
       if (isLikelyReworkPrompt(event.prompt)) {
-        const recentIdx = existingRuns.findIndex(
-          (r) =>
-            r.terminalId === event.terminalId &&
-            promptTs - r.finishedAt <= REWORK_WINDOW_MS &&
-            promptTs >= r.finishedAt
-        )
+        const knownSessionId = lastSessionByTerminalId.get(event.terminalId) ?? null
+        const normEventAgent = normalizeAgentName(event.agent)
+        const recentIdx = existingRuns.findIndex((r) => {
+          const withinWindow =
+            promptTs - r.finishedAt <= REWORK_WINDOW_MS && promptTs >= r.finishedAt
+          if (!withinWindow) return false
+          if (knownSessionId && r.sessionId === knownSessionId) return true
+          if (r.terminalId && r.terminalId === event.terminalId) return true
+          // Match sessions without terminalId (e.g. Antigravity) by same agent within rework window.
+          if (!r.terminalId && normEventAgent !== 'unknown' && r.agent === normEventAgent) {
+            return true
+          }
+          return false
+        })
+
         if (recentIdx >= 0) {
           const prev = existingRuns[recentIdx]
           const nextRework = prev.reworkCount + 1
-          existingRuns[recentIdx] = rescoreRun({
-            ...prev,
-            firstPass: false,
-            reworkCount: nextRework
-          })
+          const tokenMedians = computeWorkspaceTokenMedians(existingRuns)
+          const alignment = computeJudgeAlignmentMetrics(existingRuns, 0)
+          existingRuns[recentIdx] = rescoreRun(
+            {
+              ...prev,
+              firstPass: false,
+              reworkCount: nextRework
+            },
+            { tokenMedians, offsetsByTask: alignment.offsetsByTask }
+          )
           await saveStoredRuns(orca, existingRuns)
           void buildAndSyncUi()
         }
@@ -1051,7 +1230,7 @@ export function createWorker(deps: WorkerDeps = {}) {
       return next(event)
     })
 
-    // Observe tool calls to detect SKILL.md reads, write tools, command logs, and repeated loops.
+    // Observe tool calls & outputs for real-time Trajectory Analysis, skills, and write detection.
     orca.hooks.on('agent.tool.after', (event) => {
       const trace = event.terminalId ? tracesByTerminalId.get(event.terminalId) : undefined
       if (!trace) return
@@ -1071,15 +1250,15 @@ export function createWorker(deps: WorkerDeps = {}) {
         trace.toolLogEntries.push(`[TOOL ${event.tool}]: ${inputStr.slice(0, 180)}`)
       }
 
-      const sig = `${event.tool}:${inputStr.slice(0, 120)}`
-      if (trace.lastToolSignature === sig) {
-        trace.consecutiveSameTool += 1
-        if (trace.consecutiveSameTool >= 3) {
-          trace.loopCount += 1
-        }
-      } else {
-        trace.lastToolSignature = sig
-        trace.consecutiveSameTool = 1
+      if (trace.toolEvents.length < MAX_TRACE_TOOL_EVENTS) {
+        trace.toolEvents.push(
+          classifyToolEvent({
+            tool: event.tool,
+            input: event.input,
+            output: event.output,
+            ts: now()
+          })
+        )
       }
     })
 
@@ -1118,16 +1297,60 @@ export function createWorker(deps: WorkerDeps = {}) {
     orca.panels.handle('eval.getSnapshot', async () => buildAndSyncUi())
     orca.panels.handle('eval.syncSessions', async () => syncHistorySessions())
 
-    orca.panels.handle('eval.voteRun', async ({ runId, vote }: { runId: string; vote: UserVote }) => {
-      const runs = await readStoredRuns(orca)
-      const updated = runs.map((r) => {
-        if (r.id !== runId) return r
-        return rescoreRun({ ...r, userVote: vote })
-      })
-      await saveStoredRuns(orca, updated)
-      lastNotice = vote ? 'Đã cập nhật đánh giá thủ công.' : 'Đã bỏ đánh giá thủ công.'
-      return buildAndSyncUi()
-    })
+    orca.panels.handle(
+      'eval.voteRun',
+      async ({
+        runId,
+        vote,
+        tags,
+        note
+      }: {
+        runId: string
+        vote: UserVote
+        tags?: FeedbackReasonTag[]
+        note?: string
+      }) => {
+        const runs = await readStoredRuns(orca)
+        const tokenMedians = computeWorkspaceTokenMedians(runs)
+        const votedAt = now()
+        const cleanTags = normalizeFeedbackTags(tags)
+        const cleanNote = typeof note === 'string' && note.trim() ? note.trim().slice(0, 200) : ''
+
+        const draftUpdated = runs.map((r) => {
+          if (r.id !== runId) return r
+          const { userFeedback: _prevFb, ...rest } = r
+          const nextFeedback: UserFeedback | null = vote
+            ? {
+                vote,
+                ...(cleanTags.length > 0 ? { tags: cleanTags } : {}),
+                ...(cleanNote ? { note: cleanNote } : {}),
+                votedAt
+              }
+            : null
+          return {
+            ...rest,
+            userVote: vote,
+            ...(nextFeedback ? { userFeedback: nextFeedback } : {})
+          }
+        })
+
+        const alignment = computeJudgeAlignmentMetrics(draftUpdated, 0)
+        const updated = draftUpdated.map((r) =>
+          r.id === runId
+            ? rescoreRun(r, { tokenMedians, offsetsByTask: alignment.offsetsByTask })
+            : r
+        )
+
+        await saveStoredRuns(orca, updated)
+        await syncCalibrationStore(orca, updated)
+        lastNotice = vote
+          ? cleanTags.length > 0
+            ? `Đã lưu đánh giá kèm ${cleanTags.length} lý do hiệu chuẩn Judge.`
+            : 'Đã cập nhật đánh giá thủ công.'
+          : 'Đã bỏ đánh giá thủ công.'
+        return buildAndSyncUi()
+      }
+    )
 
     orca.panels.handle(
       'eval.saveDeepEvalConfig',
@@ -1199,6 +1422,17 @@ export function createWorker(deps: WorkerDeps = {}) {
         )
       }
 
+      const storedCases = await readStoredCalibrationCases(orca)
+      const calibrationExamples = selectCalibrationExamplesForRun(
+        storedCases.length > 0 ? storedCases : extractCalibrationCases(runs, MAX_CALIBRATION_CASES),
+        {
+          runId: target.id,
+          taskType: target.taskType,
+          taskMode: target.taskMode ?? 'code'
+        },
+        3
+      )
+
       const rawDeepEval = await execDeepEval({
         run: target,
         provider: routing.provider,
@@ -1206,6 +1440,7 @@ export function createWorker(deps: WorkerDeps = {}) {
         apiKey: apiKey.trim(),
         crossFamily: routing.crossFamily,
         biasWarning: routing.biasWarning,
+        calibrationExamples,
         now: now()
       })
 
@@ -1218,15 +1453,33 @@ export function createWorker(deps: WorkerDeps = {}) {
           rawDeepEval.biasWarning !== undefined ? rawDeepEval.biasWarning : routing.biasWarning
       }
 
-      const rescoredTarget = rescoreRun({
-        ...target,
-        deepEval
-      })
+      const enrichedTrajectory =
+        target.trajectory ?? (target.sessionId ? getSessionTrajectory(target.sessionId) ?? undefined : undefined)
+      const tokenMedians = computeWorkspaceTokenMedians(runs)
+      const alignment = computeJudgeAlignmentMetrics(runs, storedCases.length)
+
+      const rescoredTarget = rescoreRun(
+        {
+          ...target,
+          deepEval,
+          ...(enrichedTrajectory
+            ? {
+                trajectory: enrichedTrajectory,
+                toolCallCount: Math.max(target.toolCallCount, enrichedTrajectory.totalToolCalls),
+                loopCount: Math.max(target.loopCount, enrichedTrajectory.errorLoopCount)
+              }
+            : {})
+        },
+        { tokenMedians, offsetsByTask: alignment.offsetsByTask }
+      )
 
       const updated = runs.map((r) => (r.id === runId ? rescoredTarget : r))
       await saveStoredRuns(orca, updated)
+      await syncCalibrationStore(orca, updated)
       const biasNote = routing.crossFamily ? ' (Cross-Family)' : ' (cùng họ model)'
-      lastNotice = `DeepEval [${routing.provider}${biasNote}] đã chấm "${target.title}": ${rescoredTarget.finalScore.toFixed(1)}★.`
+      const calNote =
+        calibrationExamples.length > 0 ? ` · ${calibrationExamples.length} mẫu hiệu chuẩn` : ''
+      lastNotice = `DeepEval [${routing.provider}${biasNote}${calNote}] đã chấm "${target.title}": ${rescoredTarget.finalScore.toFixed(1)}★.`
       return buildAndSyncUi()
     })
 
@@ -1234,6 +1487,8 @@ export function createWorker(deps: WorkerDeps = {}) {
       'eval.overrideTaskType',
       async ({ runId, taskType }: { runId: string; taskType: TaskType }) => {
         const runs = await readStoredRuns(orca)
+        const tokenMedians = computeWorkspaceTokenMedians(runs)
+        const alignment = computeJudgeAlignmentMetrics(runs, 0)
         const updated = runs.map((r) => {
           if (r.id !== runId) return r
           const nextAntiTamper =
@@ -1245,13 +1500,16 @@ export function createWorker(deps: WorkerDeps = {}) {
                 )
               : r.antiTamperFlags
           const { antiTamperFlags: _prevFlags, ...rest } = r
-          return rescoreRun({
-            ...rest,
-            taskType,
-            ...(nextAntiTamper && nextAntiTamper.length > 0
-              ? { antiTamperFlags: nextAntiTamper }
-              : {})
-          })
+          return rescoreRun(
+            {
+              ...rest,
+              taskType,
+              ...(nextAntiTamper && nextAntiTamper.length > 0
+                ? { antiTamperFlags: nextAntiTamper }
+                : {})
+            },
+            { tokenMedians, offsetsByTask: alignment.offsetsByTask }
+          )
         })
         await saveStoredRuns(orca, updated)
         lastNotice = 'Đã cập nhật phân loại task và tính lại điểm.'
@@ -1263,9 +1521,14 @@ export function createWorker(deps: WorkerDeps = {}) {
       'eval.overrideTaskMode',
       async ({ runId, taskMode }: { runId: string; taskMode: TaskMode }) => {
         const runs = await readStoredRuns(orca)
+        const tokenMedians = computeWorkspaceTokenMedians(runs)
+        const alignment = computeJudgeAlignmentMetrics(runs, 0)
         const updated = runs.map((r) => {
           if (r.id !== runId) return r
-          return rescoreRun({ ...r, taskMode })
+          return rescoreRun(
+            { ...r, taskMode },
+            { tokenMedians, offsetsByTask: alignment.offsetsByTask }
+          )
         })
         await saveStoredRuns(orca, updated)
         lastNotice = `Đã chuyển chế độ phiên sang ${taskMode === 'qa' ? 'Q&A (Chỉ đọc)' : 'Code (Sửa mã)'}.`
@@ -1277,12 +1540,14 @@ export function createWorker(deps: WorkerDeps = {}) {
       const runs = await readStoredRuns(orca)
       const remaining = runs.filter((r) => r.id !== runId)
       await saveStoredRuns(orca, remaining)
+      await syncCalibrationStore(orca, remaining)
       lastNotice = 'Đã xóa bản ghi đánh giá.'
       return buildAndSyncUi()
     })
 
     orca.panels.handle('eval.clearAll', async () => {
       await saveStoredRuns(orca, [])
+      await orca.storage.set(STORAGE_CALIBRATION_KEY, [])
       lastNotice = 'Đã xóa toàn bộ lịch sử đánh giá.'
       return buildAndSyncUi()
     })
