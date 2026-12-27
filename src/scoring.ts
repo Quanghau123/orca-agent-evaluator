@@ -452,6 +452,11 @@ export function buildEvalSnapshot(
     noSkillPool.filter((r) => r.totalTokens > 0).map((r) => r.totalTokens)
   )
 
+  const baselineFirstPassRate =
+    noSkillPool.length > 0
+      ? Math.round((noSkillPool.filter((r) => r.firstPass).length / noSkillPool.length) * 100)
+      : null
+
   const bySkill = new Map<string, EvaluatedRun[]>()
   for (const run of sortedRuns) {
     for (const skill of run.skillsUsed) {
@@ -469,6 +474,17 @@ export function buildEvalSnapshot(
       const avgTok = Math.round(
         average(skillPool.filter((r) => r.totalTokens > 0).map((r) => r.totalTokens)) ?? 0
       )
+      const avgDurRaw = average(
+        skillPool.filter((r) => r.durationMs > 0).map((r) => r.durationMs)
+      )
+      const avgDurationWithSkill = avgDurRaw !== null ? Math.round(avgDurRaw) : null
+      const firstPassRateWithSkill =
+        skillPool.length > 0
+          ? Math.round((skillPool.filter((r) => r.firstPass).length / skillPool.length) * 100)
+          : null
+      const testPassCount = skillRuns.filter((r) => r.testSignal === 'pass').length
+      const testFailCount = skillRuns.filter((r) => r.testSignal === 'fail').length
+
       const baseStars = baselineStarsOverall !== null ? round1(baselineStarsOverall) : null
       const baseTokens =
         baselineTokensOverall !== null ? Math.round(baselineTokensOverall) : null
@@ -479,33 +495,36 @@ export function buildEvalSnapshot(
           : null
 
       let verdict: SkillVerdict = 'neutral'
-      let verdictReason = ''
+      let explanation = ''
       if (!hasEvidence) {
-        verdictReason =
-          'Các phiên dùng Skill này đều là lịch sử cũ chưa có kết quả kiểm chứng nên điểm đang giữ tạm ở mức 3.0★.'
+        explanation = `Hiện mới có ${skillRuns.length} phiên dùng Skill này nhưng chưa có phiên nào được kiểm chứng (chưa chạy test hay DeepEval). Hãy bấm "Chấm DeepEval" trên các phiên bên dưới để có số liệu thật.`
       } else if (verifiedSkillRuns.length < 2) {
-        verdictReason = `Mới có ${verifiedSkillRuns.length} phiên đã kiểm chứng dùng Skill này — cần ít nhất 2 phiên đã kiểm chứng để đánh giá chính xác.`
+        explanation = `Mới có ${verifiedSkillRuns.length}/${skillRuns.length} phiên đã kiểm chứng — cần ít nhất 2 phiên đã kiểm chứng để kết luận Skill này hiệu quả hay tốn token.`
       } else if (starDelta !== null && starDelta >= 0.2) {
         verdict = 'effective'
-        verdictReason = `Khi bật Skill này, kết quả cao hơn trung bình +${starDelta.toFixed(1)}★ so với lúc không dùng Skill.`
+        explanation = `Trong ${verifiedSkillRuns.length} phiên đã kiểm chứng, dùng Skill giúp đạt ${avgStars.toFixed(1)}★ (cao hơn +${starDelta.toFixed(1)}★ so với lúc không dùng Skill).`
       } else if (
         tokenDeltaPct !== null &&
         tokenDeltaPct >= 30 &&
         (starDelta === null || starDelta <= 0)
       ) {
         verdict = 'token_heavy'
-        verdictReason = `Skill này làm tốn thêm ${tokenDeltaPct}% token nhưng chất lượng chưa cải thiện rõ.`
+        explanation = `Dùng Skill làm lượng token tăng +${tokenDeltaPct}% nhưng điểm trung bình (${avgStars.toFixed(1)}★) không cao hơn lúc không dùng (${baseStars?.toFixed(1) ?? '—'}★).`
       } else if (baseStars === null) {
-        verdictReason = 'Chưa có phiên nào không dùng Skill để so sánh đối chiếu.'
+        explanation = `Đạt ${avgStars.toFixed(1)}★ qua ${verifiedSkillRuns.length} phiên đã kiểm chứng (chưa có phiên không dùng Skill để đối chiếu).`
       } else {
-        verdictReason = `Chất lượng khi dùng Skill (${avgStars.toFixed(1)}★) hiện tương đương lúc không dùng (${baseStars.toFixed(1)}★).`
+        explanation = `Điểm trung bình khi dùng Skill (${avgStars.toFixed(1)}★) hiện tương đương lúc không dùng Skill (${baseStars.toFixed(1)}★).`
       }
-
-      const explanation = `Đã dùng trong ${skillRuns.length} phiên. ${verdictReason}`
 
       return {
         skill,
         usageCount: skillRuns.length,
+        verifiedCount: verifiedSkillRuns.length,
+        firstPassRateWithSkill,
+        baselineFirstPassRate,
+        testPassCount,
+        testFailCount,
+        avgDurationWithSkill,
         avgStarsWithSkill: avgStars,
         baselineStars: baseStars,
         baselineCount: noSkillPool.length,

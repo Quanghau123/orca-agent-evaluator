@@ -106,6 +106,12 @@ export type SkillVerdict = 'effective' | 'neutral' | 'token_heavy'
 export type SkillImpactRow = {
   skill: string
   usageCount: number
+  verifiedCount: number
+  firstPassRateWithSkill: number | null
+  baselineFirstPassRate: number | null
+  testPassCount: number
+  testFailCount: number
+  avgDurationWithSkill: number | null
   avgStarsWithSkill: number
   baselineStars: number | null
   baselineCount: number

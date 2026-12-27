@@ -79,6 +79,12 @@ const SAMPLE_SNAPSHOT: EvalSnapshot = {
     {
       skill: 'aiagent-test-crafting',
       usageCount: 1,
+      verifiedCount: 1,
+      firstPassRateWithSkill: 100,
+      baselineFirstPassRate: 80,
+      testPassCount: 1,
+      testFailCount: 0,
+      avgDurationWithSkill: 120_000,
       avgStarsWithSkill: 4.8,
       baselineStars: 4.0,
       baselineCount: 1,

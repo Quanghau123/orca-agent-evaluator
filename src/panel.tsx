@@ -722,7 +722,7 @@ function renderSkillsTab(snap: EvalSnapshot) {
         <Box border radius="md" padding="sm" background="card">
           <Stack gap="xs">
             <Row justify="between" align="center" wrap>
-              <Text weight="semibold">Giải thích: "{selectedSkillRow.skill}"</Text>
+              <Text weight="semibold">{selectedSkillRow.skill}</Text>
               <Badge
                 tone={
                   selectedSkillRow.verdict === 'effective'
@@ -741,18 +741,33 @@ function renderSkillsTab(snap: EvalSnapshot) {
             </Row>
             <Text size="xs">{selectedSkillRow.explanation}</Text>
             <KeyValue
-              label="So sánh trực tiếp"
+              label="Thông số chi tiết"
               items={[
                 {
-                  label: 'Khi CÓ dùng Skill',
-                  value: `${selectedSkillRow.avgStarsWithSkill.toFixed(1)}★ (${selectedSkillRow.usageCount} phiên)`
+                  label: 'Phiên đã kiểm chứng',
+                  value: `${selectedSkillRow.verifiedCount} / ${selectedSkillRow.usageCount} phiên (cần >= 2 để kết luận)`
                 },
                 {
-                  label: 'Khi KHÔNG dùng Skill',
+                  label: 'Sao (Có Skill / Không Skill)',
+                  value: `${selectedSkillRow.avgStarsWithSkill.toFixed(1)}★ (${selectedSkillRow.usageCount} phiên) vs ${selectedSkillRow.baselineStars !== null ? `${selectedSkillRow.baselineStars.toFixed(1)}★ (${selectedSkillRow.baselineCount} phiên)` : 'Chưa có mốc'}`
+                },
+                {
+                  label: 'Đúng lượt đầu (1-Pass)',
                   value:
-                    selectedSkillRow.baselineStars !== null
-                      ? `${selectedSkillRow.baselineStars.toFixed(1)}★ (${selectedSkillRow.baselineCount} phiên)`
-                      : 'Chưa có mốc'
+                    selectedSkillRow.firstPassRateWithSkill !== null
+                      ? `${selectedSkillRow.firstPassRateWithSkill}% (không Skill: ${selectedSkillRow.baselineFirstPassRate ?? '—'}%)`
+                      : '—'
+                },
+                {
+                  label: 'Test đạt / lỗi',
+                  value:
+                    selectedSkillRow.testPassCount + selectedSkillRow.testFailCount > 0
+                      ? `${selectedSkillRow.testPassCount} đạt · ${selectedSkillRow.testFailCount} lỗi`
+                      : 'Chưa ghi nhận log test'
+                },
+                {
+                  label: 'Thời gian TB / Token TB',
+                  value: `${formatDuration(selectedSkillRow.avgDurationWithSkill ?? 0)} · ${formatTokens(selectedSkillRow.avgTokensWithSkill)} tok`
                 }
               ]}
             />
