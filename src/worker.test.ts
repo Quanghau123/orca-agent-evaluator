@@ -12,7 +12,10 @@ import {
   extractCommandLogsFromLines,
   extractSkillsFromText,
   extractSkillsFromTranscript,
-  isLikelyReworkPrompt
+  extractTokensFromTranscript,
+  extractVerificationSignalsFromTranscript,
+  isLikelyReworkPrompt,
+  isValidSkillName
 } from './classifier'
 import {
   buildEvidencePacketForRun,
@@ -1109,7 +1112,7 @@ test('Empirical regression guards: Antigravity schema, Codex developer-skill fil
     }),
     JSON.stringify({
       type: 'SYSTEM_MESSAGE',
-      content: 'Available skills: C:\\skills\\fake-system-skill\\SKILL.md'
+      content: 'Available skills: C:\\skills\\aiagent-flow\\SKILL.md C:\\skills\\fake-system-skill\\SKILL.md'
     }),
     JSON.stringify({
       type: 'PLANNER_RESPONSE',
@@ -1254,4 +1257,521 @@ test('Empirical regression guards: Antigravity schema, Codex developer-skill fil
     'feature'
   )
   assert.ok(flags.some((f) => f.code === 'test_skipped'))
+})
+
+test('Audit Fix 1: Antigravity/Codex/Claude transcript token extraction recovers totalTokens and computes non-null tokenDeltaPct', async () => {
+  // Antigravity PLANNER_RESPONSE sums input_tokens + cache_read_tokens + output_tokens and deduplicates step_index
+  const agyTokenJsonl = [
+    JSON.stringify({
+      step_index: 1,
+      type: 'PLANNER_RESPONSE',
+      input_tokens: 27_740,
+      cache_read_tokens: 0,
+      output_tokens: 695
+    }),
+    JSON.stringify({
+      step_index: 1,
+      type: 'PLANNER_RESPONSE',
+      input_tokens: 27_740,
+      cache_read_tokens: 0,
+      output_tokens: 695
+    }),
+    JSON.stringify({
+      step_index: 3,
+      type: 'PLANNER_RESPONSE',
+      input_tokens: 3_341,
+      cache_read_tokens: 25_753,
+      output_tokens: 170
+    })
+  ].join('\n')
+  assert.equal(extractTokensFromTranscript(agyTokenJsonl), 27_740 + 695 + 3_341 + 25_753 + 170)
+
+  // Codex token_count takes max cumulative total_tokens (never double-sums)
+  const codexTokenJsonl = [
+    JSON.stringify({
+      type: 'event_msg',
+      payload: {
+        type: 'token_count',
+        info: { total_token_usage: { input_tokens: 100_000, output_tokens: 1_500, total_tokens: 101_500 } }
+      }
+    }),
+    JSON.stringify({
+      type: 'event_msg',
+      payload: {
+        type: 'token_count',
+        info: { total_token_usage: { input_tokens: 250_000, output_tokens: 4_000, total_tokens: 254_000 } }
+      }
+    })
+  ].join('\n')
+  assert.equal(extractTokensFromTranscript(codexTokenJsonl), 254_000)
+
+  // Claude message.usage sums unique message IDs
+  const claudeTokenJsonl = [
+    JSON.stringify({
+      type: 'assistant',
+      message: {
+        id: 'msg_1',
+        usage: { input_tokens: 1_000, cache_read_input_tokens: 9_000, cache_creation_input_tokens: 500, output_tokens: 400 }
+      }
+    }),
+    JSON.stringify({
+      type: 'assistant',
+      message: {
+        id: 'msg_1',
+        usage: { input_tokens: 1_000, cache_read_input_tokens: 9_000, cache_creation_input_tokens: 500, output_tokens: 400 }
+      }
+    })
+  ].join('\n')
+  assert.equal(extractTokensFromTranscript(claudeTokenJsonl), 10_900)
+
+  // Worker sync recovers totalTokens for Antigravity runs with sess.totalTokens=0 so tokenDeltaPct is non-null
+  const host = mockHost({
+    results: {
+      'agent.listSessions': {
+        sessions: [
+          {
+            sessionId: 'agy_tok_with_skill',
+            agent: 'antigravity',
+            title: 'Implement cache guard',
+            workspaceId: null,
+            hostId: 'local',
+            branch: 'main',
+            createdAt: 100_000,
+            updatedAt: 220_000,
+            messageCount: 8,
+            totalTokens: 0,
+            running: false
+          },
+          {
+            sessionId: 'agy_tok_baseline',
+            agent: 'antigravity',
+            title: 'Fix typo in docs',
+            workspaceId: null,
+            hostId: 'local',
+            branch: 'main',
+            createdAt: 300_000,
+            updatedAt: 360_000,
+            messageCount: 4,
+            totalTokens: 0,
+            running: false
+          }
+        ],
+        truncated: false
+      }
+    }
+  })
+
+  const worker = await mountWorker(
+    {
+      default: createWorker({
+        readSessionTelemetry: (sid) =>
+          sid === 'agy_tok_with_skill'
+            ? {
+                skills: ['aiagent-flow'],
+                totalTokens: 120_000,
+                buildSignal: 'pass',
+                testSignal: 'pass',
+                commandLogs: '2 test file(s) passed (node).'
+              }
+            : {
+                skills: [],
+                totalTokens: 100_000,
+                buildSignal: 'pass',
+                testSignal: 'pass',
+                commandLogs: '2 test file(s) passed (node).'
+              }
+      })
+    },
+    { host }
+  )
+
+  const snap = await worker.request('eval.syncSessions')
+  const skillRun = snap.runs.find((r) => r.sessionId === 'agy_tok_with_skill')!
+  assert.equal(skillRun.totalTokens, 120_000)
+  const skillRow = snap.skills.find((s) => s.skill === 'aiagent-flow')!
+  assert.equal(skillRow.avgTokensWithSkill, 120_000)
+  assert.equal(skillRow.baselineTokens, 100_000)
+  assert.equal(skillRow.tokenDeltaPct, 20)
+
+  await worker.deactivate()
+})
+
+test('Audit Fix 2: Codex skill extractor captures real skill reads/invocations while blocking developer, world_state, compacted, and edit payloads', () => {
+  const codexRollout = [
+    // System / developer catalog -> MUST be ignored
+    JSON.stringify({
+      type: 'response_item',
+      payload: {
+        type: 'message',
+        role: 'developer',
+        content: [
+          {
+            type: 'input_text',
+            text: '<skills_instructions>\n- pdf: C:/skills/pdf/SKILL.md\n- generate-audio: C:/skills/generate-audio/SKILL.md\n</skills_instructions>'
+          }
+        ]
+      }
+    }),
+    // world_state host_skills -> MUST be ignored
+    JSON.stringify({
+      type: 'world_state',
+      payload: {
+        full: true,
+        state: { host_skills: { body: 'C:/skills/video-understanding/SKILL.md' } }
+      }
+    }),
+    // compacted replacement_history embedding developer skill catalog -> MUST be ignored
+    JSON.stringify({
+      type: 'compacted',
+      payload: {
+        message: '',
+        replacement_history: [
+          {
+            type: 'message',
+            role: 'developer',
+            content: [{ type: 'input_text', text: 'Catalog: C:/skills/visualize/SKILL.md C:/skills/presentations/SKILL.md' }]
+          }
+        ]
+      }
+    }),
+    // Real user prompt using $skill and /skill, plus PowerShell vars ($snap, $env) that must NOT match
+    JSON.stringify({
+      type: 'response_item',
+      payload: {
+        type: 'message',
+        role: 'user',
+        content: [
+          {
+            type: 'input_text',
+            text: 'Run $orca-cli and /aiagent-review, then inspect $snap and $env in PowerShell'
+          }
+        ]
+      }
+    }),
+    // Real Codex custom_tool_call `exec` reading SKILL.md via PowerShell Get-Content
+    JSON.stringify({
+      type: 'response_item',
+      payload: {
+        type: 'custom_tool_call',
+        name: 'exec',
+        input: 'text(await tools.exec_command({cmd:"Get-Content C:/Users/dev/.codex/plugins/cache/tdq/skills/tdq-intake/SKILL.md"}))'
+      }
+    }),
+    // Real Codex event_msg CommandExecution reading another SKILL.md
+    JSON.stringify({
+      type: 'event_msg',
+      payload: {
+        type: 'item_completed',
+        item: {
+          type: 'CommandExecution',
+          command: ['pwsh.exe', '-Command', "Get-Content 'C:\\skills\\aiagent-test-crafting\\SKILL.md'"],
+          exit_code: 0,
+          aggregated_output: '---'
+        }
+      }
+    }),
+    // apply_patch editing a test file that mentions a skill path -> MUST NOT count as skill usage
+    JSON.stringify({
+      type: 'response_item',
+      payload: {
+        type: 'custom_tool_call',
+        name: 'apply_patch',
+        input: '+ const sample = "C:\\\\skills\\\\code-unit-test\\\\SKILL.md"'
+      }
+    })
+  ].join('\n')
+
+  const extracted = extractSkillsFromTranscript(codexRollout).sort()
+  assert.deepEqual(extracted, ['aiagent-review', 'aiagent-test-crafting', 'orca-cli', 'tdq-intake'])
+})
+
+test('Audit Fix 3: Transcript verification extractor captures Antigravity/Codex pass/fail signals, updates firstPassRate, and unlocks skill verdicts', async () => {
+  // 1. Antigravity: read_file of worker.test.ts must NOT cause false signal; later background task pass overrides earlier fail
+  const agyVerifyJsonl = [
+    JSON.stringify({
+      type: 'PLANNER_RESPONSE',
+      tool_calls: [{ name: 'read_file', args: { Path: '"C:\\\\repo\\\\src\\\\worker.test.ts"' } }]
+    }),
+    JSON.stringify({
+      type: 'GENERIC',
+      content: "assert.equal(detectTestSignalFromLines(['ℹ fail 2']), 'fail')\nerror TS2322: fixture"
+    }),
+    JSON.stringify({
+      type: 'PLANNER_RESPONSE',
+      tool_calls: [{ name: 'run_command', args: { CommandLine: '"npx tsc -p tsconfig.json --noEmit && orca plugin test ."' } }]
+    }),
+    JSON.stringify({
+      type: 'GENERIC',
+      content: 'Tool is running as a background task with task id: sess_1/task-38'
+    }),
+    JSON.stringify({
+      type: 'SYSTEM_MESSAGE',
+      content: 'Task id "sess_1/task-38" finished with result:\nCommand exited with code 1.\n\nCommand output:\nℹ pass 3\nℹ fail 1'
+    }),
+    JSON.stringify({
+      type: 'PLANNER_RESPONSE',
+      tool_calls: [{ name: 'run_command', args: { CommandLine: '"npx tsc -p tsconfig.json --noEmit && orca plugin test ."' } }]
+    }),
+    JSON.stringify({
+      type: 'GENERIC',
+      content: 'Tool is running as a background task with task id: sess_1/task-44'
+    }),
+    JSON.stringify({
+      type: 'SYSTEM_MESSAGE',
+      content: 'Task id "sess_1/task-44" finished with result:\nCommand exited with code 0.\n\nCommand output:\nℹ pass 4\nℹ fail 0\n2 test file(s) passed (node).'
+    })
+  ].join('\n')
+
+  const agySignals = extractVerificationSignalsFromTranscript(agyVerifyJsonl)
+  assert.equal(agySignals.testSignal, 'pass')
+  assert.equal(agySignals.buildSignal, 'pass')
+  assert.ok(agySignals.commandLogs.includes('2 test file(s) passed'))
+
+  // 2. Antigravity read_file ONLY transcript stays unknown/unknown (no false positive from test fixture content)
+  const agyReadOnlyJsonl = [
+    JSON.stringify({
+      type: 'PLANNER_RESPONSE',
+      tool_calls: [{ name: 'read_file', args: { Path: '"src/worker.test.ts"' } }]
+    }),
+    JSON.stringify({
+      type: 'GENERIC',
+      content: 'ℹ fail 0\nFound 0 errors.\nFailed! - Failed: 17, Passed: 3114'
+    })
+  ].join('\n')
+  assert.deepEqual(extractVerificationSignalsFromTranscript(agyReadOnlyJsonl), {
+    buildSignal: 'unknown',
+    testSignal: 'unknown',
+    commandLogs: ''
+  })
+
+  // 3. Codex: dotnet build 0 Error(s) + dotnet test Failed! -> build=pass, test=fail
+  const codexFailJsonl = [
+    JSON.stringify({
+      type: 'event_msg',
+      payload: {
+        type: 'item_completed',
+        item: {
+          type: 'CommandExecution',
+          command: ['pwsh.exe', '-Command', 'dotnet build'],
+          exit_code: 0,
+          aggregated_output: '    4 Warning(s)\n    0 Error(s)\n'
+        }
+      }
+    }),
+    JSON.stringify({
+      type: 'event_msg',
+      payload: {
+        type: 'item_completed',
+        item: {
+          type: 'CommandExecution',
+          command: ['pwsh.exe', '-Command', 'dotnet test'],
+          exit_code: 1,
+          aggregated_output: 'Failed!  - Failed:    17, Passed:  3114, Skipped:    21, Total:  3152'
+        }
+      }
+    })
+  ].join('\n')
+  const codexFail = extractVerificationSignalsFromTranscript(codexFailJsonl)
+  assert.equal(codexFail.buildSignal, 'pass')
+  assert.equal(codexFail.testSignal, 'fail')
+
+  // 4. Codex: Python unittest FAILED followed by Ran 28 tests ... OK -> test=pass
+  const codexUnittestJsonl = [
+    JSON.stringify({
+      type: 'event_msg',
+      payload: {
+        type: 'item_completed',
+        item: {
+          type: 'CommandExecution',
+          command: ['pwsh.exe', '-Command', 'python -m unittest discover -s tests'],
+          exit_code: 1,
+          aggregated_output: 'Ran 1 test in 0.5s\n\nFAILED (failures=1)'
+        }
+      }
+    }),
+    JSON.stringify({
+      type: 'event_msg',
+      payload: {
+        type: 'item_completed',
+        item: {
+          type: 'CommandExecution',
+          command: ['pwsh.exe', '-Command', 'python -m unittest discover -s tests'],
+          exit_code: 0,
+          aggregated_output: 'Ran 28 tests in 4.2s\n\nOK'
+        }
+      }
+    })
+  ].join('\n')
+  assert.equal(extractVerificationSignalsFromTranscript(codexUnittestJsonl).testSignal, 'pass')
+
+  // 5. Synced runs with failing testSignal get firstPass=false (firstPassRate < 100%) and verified runs unlock effective skill verdict
+  const host = mockHost({
+    results: {
+      'agent.listSessions': {
+        sessions: [
+          {
+            sessionId: 'sync_pass_1',
+            agent: 'antigravity',
+            title: 'Implement auth guard',
+            workspaceId: null,
+            hostId: 'local',
+            branch: 'main',
+            createdAt: 100_000,
+            updatedAt: 200_000,
+            messageCount: 6,
+            totalTokens: 0,
+            running: false
+          },
+          {
+            sessionId: 'sync_pass_2',
+            agent: 'antigravity',
+            title: 'Implement token refresh',
+            workspaceId: null,
+            hostId: 'local',
+            branch: 'main',
+            createdAt: 300_000,
+            updatedAt: 400_000,
+            messageCount: 6,
+            totalTokens: 0,
+            running: false
+          },
+          {
+            sessionId: 'sync_fail_base',
+            agent: 'codex',
+            title: 'Fix payment webhook',
+            workspaceId: null,
+            hostId: 'local',
+            branch: 'main',
+            createdAt: 500_000,
+            updatedAt: 620_000,
+            messageCount: 8,
+            totalTokens: 80_000,
+            running: false
+          }
+        ],
+        truncated: false
+      }
+    }
+  })
+
+  const worker = await mountWorker(
+    {
+      default: createWorker({
+        readSessionTelemetry: (sid) => {
+          if (sid === 'sync_fail_base') {
+            return {
+              skills: [],
+              totalTokens: 80_000,
+              buildSignal: 'pass',
+              testSignal: 'fail',
+              commandLogs: 'Failed! - Failed: 2, Passed: 10'
+            }
+          }
+          return {
+            skills: ['aiagent-test-crafting'],
+            totalTokens: 50_000,
+            buildSignal: 'pass',
+            testSignal: 'pass',
+            commandLogs: 'ℹ pass 10\nℹ fail 0'
+          }
+        }
+      })
+    },
+    { host }
+  )
+
+  const snap = await worker.request('eval.syncSessions')
+  const failRun = snap.runs.find((r) => r.sessionId === 'sync_fail_base')!
+  assert.equal(failRun.testSignal, 'fail')
+  assert.equal(failRun.firstPass, false)
+  assert.equal(failRun.confidence, 'verified')
+  assert.ok(failRun.finalScore <= 2.5)
+  assert.equal(snap.firstPassRate, 67)
+  assert.equal(snap.verifiedRuns, 3)
+
+  const skillRow = snap.skills.find((s) => s.skill === 'aiagent-test-crafting')!
+  assert.equal(skillRow.verifiedCount, 2)
+  assert.equal(skillRow.testPassCount, 2)
+  assert.equal(skillRow.verdict, 'effective')
+
+  await worker.deactivate()
+})
+
+test('Audit Fix 4: fake-system-skill is blocked at extraction, storage normalization, sync, and snapshot aggregation', async () => {
+  // 1. Direct validator rejects synthetic fixture skill names
+  assert.equal(isValidSkillName('fake-system-skill'), false)
+  assert.equal(isValidSkillName('mock-skill'), false)
+  assert.equal(isValidSkillName('dummy-workflow'), false)
+  assert.equal(isValidSkillName('aiagent-test-crafting'), true)
+
+  // 2. Editing worker.test.ts containing fake-system-skill must NOT extract any skill
+  const editTestFileJsonl = [
+    JSON.stringify({
+      type: 'PLANNER_RESPONSE',
+      tool_calls: [
+        {
+          name: 'edit_file',
+          args: {
+            Path: '"C:\\\\repo\\\\src\\\\worker.test.ts"',
+            Replacement: '"content: \'Available skills: C:\\\\\\\\skills\\\\\\\\fake-system-skill\\\\\\\\SKILL.md\'"'
+          }
+        }
+      ]
+    })
+  ].join('\n')
+  assert.deepEqual(extractSkillsFromTranscript(editTestFileJsonl), [])
+
+  // 3. Direct buildEvalSnapshot strips fake-system-skill from $snap.skills even if present on raw input run
+  const pollutedRun: EvaluatedRun = {
+    id: 'run_polluted',
+    sessionId: 'sess_polluted',
+    terminalId: null,
+    agent: 'antigravity',
+    workspaceId: null,
+    workspaceName: 'Repo',
+    title: 'Update README',
+    taskType: 'feature',
+    taskMode: 'code',
+    skillsUsed: ['fake-system-skill', 'aiagent-review'],
+    outcome: 'success',
+    firstPass: true,
+    reworkCount: 0,
+    blockedCount: 0,
+    toolCallCount: 4,
+    loopCount: 0,
+    durationMs: 60_000,
+    totalTokens: 50_000,
+    diffFiles: 1,
+    diffInsertions: 10,
+    diffDeletions: 2,
+    testSignal: 'pass',
+    buildSignal: 'pass',
+    autoScore: 4.5,
+    finalScore: 4.5,
+    confidence: 'verified',
+    userVote: null,
+    reasons: [],
+    startedAt: 1000,
+    finishedAt: 61_000
+  }
+  const directSnap = buildEvalSnapshot([pollutedRun], { lastSyncedAt: null, lastNotice: null })
+  assert.equal(directSnap.skills.some((s) => s.skill === 'fake-system-skill'), false)
+  assert.equal(directSnap.skills.some((s) => s.skill === 'aiagent-review'), true)
+
+  // 4. Worker loading legacy storage.json strips fake-system-skill immediately and persists clean skills on sync
+  const host = mockHost({
+    storage: {
+      'eval.runs.v1': [pollutedRun]
+    }
+  })
+  const worker = await mountWorker({ default: createWorker() }, { host })
+  const initialSnap = await worker.request('eval.getSnapshot')
+  assert.equal(initialSnap.skills.some((s) => s.skill === 'fake-system-skill'), false)
+  assert.deepEqual(initialSnap.runs[0].skillsUsed, ['aiagent-review'])
+
+  const syncedSnap = await worker.request('eval.syncSessions')
+  assert.equal(syncedSnap.skills.some((s) => s.skill === 'fake-system-skill'), false)
+  assert.deepEqual(syncedSnap.runs[0].skillsUsed, ['aiagent-review'])
+
+  await worker.deactivate()
 })

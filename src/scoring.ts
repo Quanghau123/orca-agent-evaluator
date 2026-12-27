@@ -1,3 +1,4 @@
+import { isValidSkillName } from './classifier'
 import { evaluateHardCeiling } from './gates'
 import {
   ALL_TASK_TYPES,
@@ -701,6 +702,7 @@ export function buildEvalSnapshot(
   const bySkill = new Map<string, EvaluatedRun[]>()
   for (const run of sortedRuns) {
     for (const skill of run.skillsUsed) {
+      if (!isValidSkillName(skill)) continue
       const list = bySkill.get(skill) ?? []
       list.push(run)
       bySkill.set(skill, list)

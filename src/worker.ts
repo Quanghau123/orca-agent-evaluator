@@ -32,10 +32,12 @@ import {
   computeDiffDeltaFromStats,
   readCodexRealTitle,
   readGitDiffStats,
+  readLocalTranscriptTelemetry,
   readSkillsFromLocalSessionTranscript,
   type GitAfterSnapshot,
   type GitBaseline,
-  type GitDiffStats
+  type GitDiffStats,
+  type LocalTranscriptTelemetry
 } from './git'
 import {
   ALL_DEEPEVAL_PROVIDERS,
@@ -54,6 +56,7 @@ import {
   type ProviderKeyStatus,
   type TaskMode,
   type TaskType,
+  type TestSignal,
   type TrajectorySummary,
   type UserFeedback,
   type UserVote
@@ -115,6 +118,13 @@ export type WorkerDeps = {
     baseline: GitBaseline
   ) => Promise<GitAfterSnapshot>
   readSessionSkills?: (sessionId: string) => string[]
+  readSessionTokens?: (sessionId: string) => number
+  readSessionVerification?: (sessionId: string) => {
+    buildSignal: BuildSignal
+    testSignal: TestSignal
+    commandLogs?: string
+  }
+  readSessionTelemetry?: (sessionId: string) => LocalTranscriptTelemetry | null
   readSessionRealTitle?: (sessionId: string) => string | null
   readSessionTrajectory?: (sessionId: string | null) => TrajectorySummary | null
   detectDeepEval?: () => Promise<DeepEvalEnvProbe>
@@ -260,7 +270,7 @@ function normalizeStoredRun(raw: unknown): EvaluatedRun | null {
         : 'feature',
     taskMode,
     skillsUsed: Array.isArray(r.skillsUsed)
-      ? r.skillsUsed.filter((s): s is string => typeof s === 'string')
+      ? r.skillsUsed.filter((s): s is string => typeof s === 'string' && isValidSkillName(s))
       : [],
     outcome:
       r.outcome === 'success' ||
@@ -505,12 +515,66 @@ export function createWorker(deps: WorkerDeps = {}) {
         }
       : captureGitAfterSnapshot)
 
+  const hasCustomTelemetryDeps = Boolean(
+    deps.readSessionSkills ||
+      deps.readSessionTokens ||
+      deps.readSessionVerification ||
+      deps.readSessionTelemetry
+  )
   const getSessionSkills = deps.readSessionSkills ?? readSkillsFromLocalSessionTranscript
   const getSessionRealTitle = deps.readSessionRealTitle ?? readCodexRealTitle
   const getSessionTrajectory = deps.readSessionTrajectory ?? readTranscriptTrajectoryForEval
   const probeDeepEval = deps.detectDeepEval ?? detectDeepEvalEnvironment
   const execDeepEval = deps.runDeepEval ?? executeDeepEvalForRun
   const now = deps.now ?? (() => Date.now())
+
+  type ResolvedSessionTelemetry = LocalTranscriptTelemetry & { hasTranscript: boolean }
+
+  const readTelemetryUncached = (sessionId: string): ResolvedSessionTelemetry => {
+    if (deps.readSessionTelemetry) {
+      const tel = deps.readSessionTelemetry(sessionId)
+      if (!tel) {
+        return {
+          skills: [],
+          totalTokens: 0,
+          buildSignal: 'unknown',
+          testSignal: 'unknown',
+          commandLogs: '',
+          hasTranscript: false
+        }
+      }
+      return { ...tel, skills: tel.skills.filter(isValidSkillName), hasTranscript: true }
+    }
+    if (!hasCustomTelemetryDeps) {
+      const tel = readLocalTranscriptTelemetry(sessionId)
+      if (!tel) {
+        return {
+          skills: [],
+          totalTokens: 0,
+          buildSignal: 'unknown',
+          testSignal: 'unknown',
+          commandLogs: '',
+          hasTranscript: false
+        }
+      }
+      return { ...tel, skills: tel.skills.filter(isValidSkillName), hasTranscript: true }
+    }
+    const skills = (deps.readSessionSkills ? deps.readSessionSkills(sessionId) : getSessionSkills(sessionId)).filter(
+      isValidSkillName
+    )
+    const totalTokens = deps.readSessionTokens ? deps.readSessionTokens(sessionId) : 0
+    const verification = deps.readSessionVerification
+      ? deps.readSessionVerification(sessionId)
+      : { buildSignal: 'unknown' as BuildSignal, testSignal: 'unknown' as TestSignal, commandLogs: '' }
+    return {
+      skills,
+      totalTokens,
+      buildSignal: verification.buildSignal,
+      testSignal: verification.testSignal,
+      commandLogs: verification.commandLogs ?? '',
+      hasTranscript: false
+    }
+  }
 
   return function activate(orca: OrcaWorkerApi): void {
     let lastNotice: string | null = null
@@ -670,6 +734,14 @@ export function createWorker(deps: WorkerDeps = {}) {
       let importedCount = 0
       let enrichedCount = 0
       const updatedRuns = [...existingRuns]
+      const telemetryCache = new Map<string, ResolvedSessionTelemetry>()
+      const getCachedTelemetry = (sessionId: string): ResolvedSessionTelemetry => {
+        const hit = telemetryCache.get(sessionId)
+        if (hit) return hit
+        const fresh = readTelemetryUncached(sessionId)
+        telemetryCache.set(sessionId, fresh)
+        return fresh
+      }
 
       if (orca.host.has('agent.listSessions')) {
         try {
@@ -683,28 +755,56 @@ export function createWorker(deps: WorkerDeps = {}) {
               ? getSessionRealTitle(sess.sessionId) ?? 'Phiên nối tiếp (Carry-over)'
               : rawSessTitle
             const cleanTitle = summarizePromptTitle(resolvedTitle)
+            const tel = getCachedTelemetry(sess.sessionId)
 
             if (existingIdx !== undefined) {
               const prev = updatedRuns[existingIdx]
-              const transcriptSkills =
-                prev.skillsUsed.length === 0 ? getSessionSkills(sess.sessionId) : []
               const prevNeedsRealTitle =
                 prev.title === 'Agent Task' ||
                 isCarryOverPlaceholder(prev.title) ||
                 prev.title === 'Phiên nối tiếp (Carry-over)'
+              const nextTitle = prevNeedsRealTitle ? cleanTitle : prev.title
+              const nextTokens =
+                prev.totalTokens > 0
+                  ? prev.totalTokens
+                  : sess.totalTokens > 0
+                    ? sess.totalTokens
+                    : tel.totalTokens
+              const nextBuildSignal =
+                prev.buildSignal && prev.buildSignal !== 'unknown'
+                  ? prev.buildSignal
+                  : tel.buildSignal
+              const nextTestSignal =
+                prev.testSignal !== 'unknown' ? prev.testSignal : tel.testSignal
+              const nextFirstPass =
+                nextTestSignal === 'fail' || nextBuildSignal === 'fail' ? false : prev.firstPass
+              const nextCommandLogs = prev.commandLogs || tel.commandLogs || undefined
+              const nextSkills = tel.hasTranscript
+                ? Array.from(
+                    new Set([
+                      ...tel.skills,
+                      ...extractSkillsFromText(nextTitle),
+                      ...(prev.fullPrompt ? extractSkillsFromText(prev.fullPrompt) : [])
+                    ])
+                  ).filter(isValidSkillName)
+                : Array.from(
+                    new Set([
+                      ...prev.skillsUsed.filter(isValidSkillName),
+                      ...tel.skills,
+                      ...extractSkillsFromText(nextTitle)
+                    ])
+                  ).filter(isValidSkillName)
+
               const needsPatch =
                 (prev.agent === 'unknown' && normAgent !== 'unknown') ||
-                (prevNeedsRealTitle && cleanTitle !== prev.title) ||
-                (prev.totalTokens === 0 && sess.totalTokens > 0) ||
-                transcriptSkills.length > 0
+                (prevNeedsRealTitle && nextTitle !== prev.title) ||
+                nextTokens !== prev.totalTokens ||
+                nextBuildSignal !== (prev.buildSignal ?? 'unknown') ||
+                nextTestSignal !== prev.testSignal ||
+                nextFirstPass !== prev.firstPass ||
+                Boolean(!prev.commandLogs && nextCommandLogs) ||
+                JSON.stringify(nextSkills) !== JSON.stringify(prev.skillsUsed)
               if (needsPatch) {
-                const nextTitle = prevNeedsRealTitle ? cleanTitle : prev.title
-                const nextSkills =
-                  prev.skillsUsed.length > 0
-                    ? prev.skillsUsed
-                    : Array.from(
-                        new Set([...extractSkillsFromText(cleanTitle), ...transcriptSkills])
-                      )
                 updatedRuns[existingIdx] = {
                   ...prev,
                   agent: prev.agent === 'unknown' ? normAgent : prev.agent,
@@ -714,7 +814,11 @@ export function createWorker(deps: WorkerDeps = {}) {
                     ? classifyTaskMode(nextTitle, { diffFiles: prev.diffFiles })
                     : prev.taskMode,
                   skillsUsed: nextSkills,
-                  totalTokens: prev.totalTokens > 0 ? prev.totalTokens : sess.totalTokens
+                  totalTokens: nextTokens,
+                  buildSignal: nextBuildSignal,
+                  testSignal: nextTestSignal,
+                  firstPass: nextFirstPass,
+                  ...(nextCommandLogs ? { commandLogs: nextCommandLogs } : {})
                 }
                 enrichedCount += 1
               }
@@ -729,25 +833,26 @@ export function createWorker(deps: WorkerDeps = {}) {
             const taskType = classifyTaskType(cleanTitle)
             const taskMode = classifyTaskMode(cleanTitle)
             const skillsUsed = Array.from(
-              new Set([
-                ...extractSkillsFromText(cleanTitle),
-                ...getSessionSkills(sess.sessionId)
-              ])
-            )
+              new Set([...extractSkillsFromText(cleanTitle), ...tel.skills])
+            ).filter(isValidSkillName)
+            const totalTokens = sess.totalTokens > 0 ? sess.totalTokens : tel.totalTokens
+            const buildSignal = tel.buildSignal
+            const testSignal = tel.testSignal
+            const firstPass = testSignal !== 'fail' && buildSignal !== 'fail'
             const offlineTrajectory = getSessionTrajectory(sess.sessionId)
             const { score, confidence, reasons, breakdown, ceilingApplied } = computeAutoScore({
               outcome: 'unconfirmed',
-              firstPass: true,
+              firstPass,
               reworkCount: 0,
               blockedCount: 0,
               loopCount: offlineTrajectory?.errorLoopCount ?? 0,
               durationMs,
-              totalTokens: sess.totalTokens,
+              totalTokens,
               diffFiles: 0,
               diffInsertions: 0,
               diffDeletions: 0,
-              testSignal: 'unknown',
-              buildSignal: 'unknown',
+              testSignal,
+              buildSignal,
               taskType,
               taskMode,
               trajectory: offlineTrajectory ?? undefined
@@ -769,19 +874,20 @@ export function createWorker(deps: WorkerDeps = {}) {
               taskMode,
               skillsUsed,
               outcome: 'unconfirmed',
-              firstPass: true,
+              firstPass,
               reworkCount: 0,
               blockedCount: 0,
               toolCallCount: offlineTrajectory?.totalToolCalls ?? 0,
               loopCount: offlineTrajectory?.errorLoopCount ?? 0,
               ...(offlineTrajectory ? { trajectory: offlineTrajectory } : {}),
               durationMs,
-              totalTokens: sess.totalTokens,
+              totalTokens,
               diffFiles: 0,
               diffInsertions: 0,
               diffDeletions: 0,
-              testSignal: 'unknown',
-              buildSignal: 'unknown',
+              testSignal,
+              buildSignal,
+              ...(tel.commandLogs ? { commandLogs: tel.commandLogs } : {}),
               ceilingApplied,
               autoScore: score,
               finalScore: score,
@@ -800,17 +906,23 @@ export function createWorker(deps: WorkerDeps = {}) {
         }
       }
 
-      const tokenMedians = computeWorkspaceTokenMedians(updatedRuns)
-      const alignment = computeJudgeAlignmentMetrics(updatedRuns, 0)
-
-      // Re-calibrate stored runs & enforce current Tier-1/2/3 rules.
+      // First pass: enrich stored runs with transcript telemetry so workspace token medians include newly recovered tokens.
+      const patchedFlags = new Array<boolean>(updatedRuns.length).fill(false)
       for (let i = 0; i < updatedRuns.length; i += 1) {
         const cur = updatedRuns[i]
         let changed = false
         let nextAgent = cur.agent
-        let nextSkills = cur.skillsUsed
+        let nextSkills = cur.skillsUsed.filter(isValidSkillName)
         let nextDuration = cur.durationMs
+        let nextTokens = cur.totalTokens
+        let nextBuildSignal: BuildSignal = cur.buildSignal ?? 'unknown'
+        let nextTestSignal: TestSignal = cur.testSignal
+        let nextFirstPass = cur.firstPass
+        let nextCommandLogs = cur.commandLogs
 
+        if (JSON.stringify(nextSkills) !== JSON.stringify(cur.skillsUsed)) {
+          changed = true
+        }
         if (cur.agent === 'unknown' && cur.terminalId === null) {
           nextAgent = 'antigravity'
           changed = true
@@ -832,48 +944,86 @@ export function createWorker(deps: WorkerDeps = {}) {
           changed = true
         }
         if (cur.sessionId) {
-          const transcriptSkills = getSessionSkills(cur.sessionId)
-          const titleSkills = extractSkillsFromText(cur.title)
-          const keptExisting = cur.skillsUsed.filter((s) => isValidSkillName(s))
-          const merged = Array.from(
-            new Set([...keptExisting, ...transcriptSkills, ...titleSkills])
-          )
-          if (JSON.stringify(merged) !== JSON.stringify(cur.skillsUsed)) {
-            nextSkills = merged
+          const tel = getCachedTelemetry(cur.sessionId)
+          const titleSkills = extractSkillsFromText(nextTitle)
+          const promptSkills = cur.fullPrompt ? extractSkillsFromText(cur.fullPrompt) : []
+          const mergedSkills = tel.hasTranscript
+            ? Array.from(new Set([...tel.skills, ...titleSkills, ...promptSkills])).filter(
+                isValidSkillName
+              )
+            : Array.from(new Set([...nextSkills, ...tel.skills, ...titleSkills])).filter(
+                isValidSkillName
+              )
+          if (JSON.stringify(mergedSkills) !== JSON.stringify(cur.skillsUsed)) {
+            nextSkills = mergedSkills
+            changed = true
+          }
+          if (nextTokens === 0 && tel.totalTokens > 0) {
+            nextTokens = tel.totalTokens
+            changed = true
+          }
+          if (nextBuildSignal === 'unknown' && tel.buildSignal !== 'unknown') {
+            nextBuildSignal = tel.buildSignal
+            changed = true
+          }
+          if (nextTestSignal === 'unknown' && tel.testSignal !== 'unknown') {
+            nextTestSignal = tel.testSignal
+            changed = true
+          }
+          if ((nextTestSignal === 'fail' || nextBuildSignal === 'fail') && nextFirstPass) {
+            nextFirstPass = false
+            changed = true
+          }
+          if (!nextCommandLogs && tel.commandLogs) {
+            nextCommandLogs = tel.commandLogs
             changed = true
           }
         }
 
         const nextTrajectory =
-          cur.trajectory ?? (cur.sessionId ? getSessionTrajectory(cur.sessionId) ?? undefined : undefined)
+          cur.trajectory ??
+          (cur.sessionId ? getSessionTrajectory(cur.sessionId) ?? undefined : undefined)
+        if (!cur.trajectory && Boolean(nextTrajectory)) {
+          changed = true
+        }
 
-        const rescored = rescoreRun(
-          {
-            ...cur,
-            agent: nextAgent,
-            title: nextTitle,
-            taskType: nextTaskType,
-            taskMode: nextTaskMode,
-            skillsUsed: nextSkills,
-            durationMs: nextDuration,
-            ...(nextTrajectory
-              ? {
-                  trajectory: nextTrajectory,
-                  toolCallCount: Math.max(cur.toolCallCount, nextTrajectory.totalToolCalls),
-                  loopCount: Math.max(cur.loopCount, nextTrajectory.errorLoopCount)
-                }
-              : {})
-          },
-          { tokenMedians, offsetsByTask: alignment.offsetsByTask }
-        )
+        updatedRuns[i] = {
+          ...cur,
+          agent: nextAgent,
+          title: nextTitle,
+          taskType: nextTaskType,
+          taskMode: nextTaskMode,
+          skillsUsed: nextSkills,
+          durationMs: nextDuration,
+          totalTokens: nextTokens,
+          buildSignal: nextBuildSignal,
+          testSignal: nextTestSignal,
+          firstPass: nextFirstPass,
+          ...(nextCommandLogs ? { commandLogs: nextCommandLogs } : {}),
+          ...(nextTrajectory
+            ? {
+                trajectory: nextTrajectory,
+                toolCallCount: Math.max(cur.toolCallCount, nextTrajectory.totalToolCalls),
+                loopCount: Math.max(cur.loopCount, nextTrajectory.errorLoopCount)
+              }
+            : {})
+        }
+        patchedFlags[i] = changed
+      }
 
+      const tokenMedians = computeWorkspaceTokenMedians(updatedRuns)
+      const alignment = computeJudgeAlignmentMetrics(updatedRuns, 0)
+
+      // Second pass: re-calibrate stored runs & enforce current Tier-1/2/3 rules.
+      for (let i = 0; i < updatedRuns.length; i += 1) {
+        const cur = updatedRuns[i]
+        const rescored = rescoreRun(cur, { tokenMedians, offsetsByTask: alignment.offsetsByTask })
         if (
-          changed ||
+          patchedFlags[i] ||
           cur.autoScore !== rescored.autoScore ||
           cur.finalScore !== rescored.finalScore ||
           cur.confidence !== rescored.confidence ||
-          cur.taskMode !== rescored.taskMode ||
-          (!cur.trajectory && Boolean(nextTrajectory))
+          cur.taskMode !== rescored.taskMode
         ) {
           updatedRuns[i] = rescored
           enrichedCount += 1
@@ -1070,9 +1220,24 @@ export function createWorker(deps: WorkerDeps = {}) {
         trace.agent = 'antigravity'
       }
 
-      if (trace.sessionId && trace.skillsUsed.size === 0) {
-        for (const sk of getSessionSkills(trace.sessionId)) {
-          trace.skillsUsed.add(sk)
+      const sessionTelemetry = trace.sessionId ? readTelemetryUncached(trace.sessionId) : null
+      if (sessionTelemetry) {
+        if (totalTokens === 0 && sessionTelemetry.totalTokens > 0) {
+          totalTokens = sessionTelemetry.totalTokens
+        }
+        if (buildSignal === 'unknown' && sessionTelemetry.buildSignal !== 'unknown') {
+          buildSignal = sessionTelemetry.buildSignal
+        }
+        if (testSignal === 'unknown' && sessionTelemetry.testSignal !== 'unknown') {
+          testSignal = sessionTelemetry.testSignal
+        }
+        if (!terminalLogExcerpt && sessionTelemetry.commandLogs) {
+          terminalLogExcerpt = sessionTelemetry.commandLogs
+        }
+        if (trace.skillsUsed.size === 0) {
+          for (const sk of sessionTelemetry.skills) {
+            trace.skillsUsed.add(sk)
+          }
         }
       }
 
@@ -1099,7 +1264,9 @@ export function createWorker(deps: WorkerDeps = {}) {
 
       const durationMs = Math.max(0, finishedAt - trace.startedAt)
       const initialFirstPass =
-        outcome === 'success' || outcome === 'unconfirmed' || outcome === 'unknown'
+        (outcome === 'success' || outcome === 'unconfirmed' || outcome === 'unknown') &&
+        testSignal !== 'fail' &&
+        buildSignal !== 'fail'
       const effectiveLoopCount = Math.max(trace.loopCount, trajectory?.errorLoopCount ?? 0)
 
       const { score, confidence, reasons, breakdown, ceilingApplied } = computeAutoScore({
@@ -1141,7 +1308,7 @@ export function createWorker(deps: WorkerDeps = {}) {
         title: trace.title,
         taskType: trace.taskType,
         taskMode,
-        skillsUsed: Array.from(trace.skillsUsed),
+        skillsUsed: Array.from(trace.skillsUsed).filter(isValidSkillName),
         outcome,
         firstPass: initialFirstPass,
         reworkCount: 0,
@@ -1243,8 +1410,10 @@ export function createWorker(deps: WorkerDeps = {}) {
       }
 
       const inputStr = JSON.stringify(event.input ?? {})
-      for (const skill of extractSkillsFromText(inputStr)) {
-        trace.skillsUsed.add(skill)
+      if (!isWriteToolName(event.tool)) {
+        for (const skill of extractSkillsFromText(inputStr)) {
+          trace.skillsUsed.add(skill)
+        }
       }
 
       if (trace.toolLogEntries.length < 30) {
