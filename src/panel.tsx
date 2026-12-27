@@ -250,8 +250,7 @@ function renderMatrixTab(snap: EvalSnapshot) {
           <Stack gap="xs">
             <Row justify="between" align="center">
               <Text weight="semibold">
-                Giải thích xếp hạng: {selectedAgentRow.agent} (
-                {selectedAgentRow.overallStars?.toFixed(1) ?? '—'}★)
+                {selectedAgentRow.agent} ({selectedAgentRow.overallStars?.toFixed(1) ?? '—'}★)
               </Text>
               <Badge tone={selectedAgentRow.verifiedRuns > 0 ? 'success' : 'neutral'}>
                 {selectedAgentRow.verifiedRuns}/{selectedAgentRow.totalRuns} đã kiểm chứng
