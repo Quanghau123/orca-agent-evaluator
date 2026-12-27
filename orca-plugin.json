@@ -1,0 +1,84 @@
+{
+  "manifestVersion": 2,
+  "id": "agent-evaluator",
+  "name": "Agent Evaluator",
+  "version": "0.1.0",
+  "description": "Tự động theo dõi, chấm sao hiệu quả AI Agent theo từng loại việc (Bugfix, Feature, Refactor, UI) & Skill đã dùng để gợi ý chọn đúng agent.",
+  "author": {
+    "name": "Quanghau123",
+    "url": "https://github.com/Quanghau123"
+  },
+  "license": "MIT",
+  "repository": "https://github.com/Quanghau123/orca-agent-evaluator",
+  "engines": {
+    "orca": ">=1.4.259"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "panels": [
+      {
+        "id": "agent-evaluator",
+        "title": "Agent Evaluator",
+        "icon": "bar-chart-3",
+        "entry": "src/panel.tsx",
+        "ui": "components"
+      }
+    ],
+    "commands": [
+      {
+        "id": "refresh-eval",
+        "title": "Agent Evaluator: Làm mới bảng chấm sao"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "eval-status",
+        "text": "Eval: Sẵn sàng",
+        "icon": "bar-chart-3",
+        "tone": "neutral",
+        "tooltip": "Agent Evaluator — Chấm sao hiệu quả Agent & Skill",
+        "command": "refresh-eval"
+      }
+    ],
+    "events": [
+      {
+        "on": "agent.status.changed"
+      },
+      {
+        "on": "workspace.changed"
+      }
+    ],
+    "hooks": [
+      {
+        "event": "agent.prompt.before",
+        "onError": "pass"
+      },
+      {
+        "event": "agent.tool.after",
+        "onError": "pass"
+      }
+    ]
+  },
+  "capabilities": [
+    {
+      "kind": "storage:own"
+    },
+    {
+      "kind": "secrets:own"
+    },
+    {
+      "kind": "workspace:read"
+    },
+    {
+      "kind": "agent:read"
+    },
+    {
+      "kind": "terminal:read"
+    },
+    {
+      "kind": "history:read"
+    }
+  ]
+}

@@ -1,0 +1,45 @@
+declare const process: {
+  readonly env: Record<string, string | undefined>
+}
+
+declare module 'node:os' {
+  export function homedir(): string
+}
+
+declare module 'node:path' {
+  export function join(...paths: string[]): string
+  export function dirname(p: string): string
+}
+
+declare module 'node:url' {
+  export function fileURLToPath(url: string | URL): string
+}
+
+declare module 'node:fs' {
+  export function existsSync(path: string): boolean
+  export function readdirSync(path: string): string[]
+  export function readFileSync(path: string, encoding: 'utf8'): string
+}
+
+declare module 'node:child_process' {
+  export interface ExecFileOptions {
+    cwd?: string
+    encoding?: string
+    timeout?: number
+    windowsHide?: boolean
+    env?: Record<string, string | undefined>
+  }
+  export type ExecFileCallback = (error: Error | null, stdout: string, stderr: string) => void
+  export type ChildProcessLike = {
+    stdin?: {
+      write(chunk: string): boolean
+      end(): void
+    } | null
+  }
+  export function execFile(
+    file: string,
+    args: readonly string[],
+    options: ExecFileOptions,
+    callback: ExecFileCallback
+  ): ChildProcessLike
+}
