@@ -428,6 +428,7 @@ function rescoreRun(
     outcome: run.outcome,
     testSignal: run.testSignal,
     buildSignal,
+    taskMode,
     diffFiles: run.diffFiles,
     diffInsertions: run.diffInsertions,
     diffDeletions: run.diffDeletions,

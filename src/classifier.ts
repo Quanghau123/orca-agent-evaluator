@@ -276,16 +276,59 @@ export function extractSkillsFromText(text: string): string[] {
 
 /**
  * Extracts only explicit `skills/<name>/SKILL.md` references from raw session transcripts.
- * Formula: Match `skills/<name>/SKILL.md` paths only, avoiding false positives from `/var`, `/tmp`, URLs.
- * Warning: Safe to run over large JSONL transcripts without matching arbitrary slash tokens.
+ * Formula: Skip system/developer prompt lines in JSONL transcripts, then match `skills/<name>/SKILL.md` paths.
+ * Warning: Avoids false positives from Codex/Claude developer skill catalogs and arbitrary slash tokens.
  */
 export function extractSkillsFromTranscript(rawTranscript: string): string[] {
   if (!rawTranscript) return []
   const found = new Set<string>()
-  SKILL_PATH_PATTERN.lastIndex = 0
-  for (let m = SKILL_PATH_PATTERN.exec(rawTranscript); m; m = SKILL_PATH_PATTERN.exec(rawTranscript)) {
-    if (m[1]) found.add(m[1].toLowerCase())
+  const scanText = (text: string) => {
+    SKILL_PATH_PATTERN.lastIndex = 0
+    for (let m = SKILL_PATH_PATTERN.exec(text); m; m = SKILL_PATH_PATTERN.exec(text)) {
+      if (m[1] && isValidSkillName(m[1])) found.add(m[1].toLowerCase())
+    }
   }
+
+  for (const rawLine of rawTranscript.split(/\r?\n/)) {
+    const trimmed = rawLine.trim()
+    if (!trimmed) continue
+    if (!trimmed.startsWith('{')) {
+      scanText(trimmed)
+      continue
+    }
+    try {
+      const entry = JSON.parse(trimmed) as {
+        type?: string
+        role?: string
+        message?: { role?: string }
+        payload?: { type?: string; role?: string; content?: unknown }
+      }
+      const role = entry.role ?? entry.message?.role ?? entry.payload?.role ?? ''
+      if (
+        role === 'developer' ||
+        role === 'system' ||
+        entry.type === 'SYSTEM_MESSAGE' ||
+        entry.type === 'session_meta' ||
+        entry.type === 'turn_context' ||
+        entry.type === 'world_state' ||
+        entry.payload?.type === 'additional_tools'
+      ) {
+        continue
+      }
+      if (
+        entry.type === 'response_item' &&
+        role === 'user' &&
+        typeof trimmed === 'string' &&
+        (trimmed.includes('# AGENTS.md instructions') || trimmed.includes('<environment_context>'))
+      ) {
+        continue
+      }
+      scanText(trimmed)
+    } catch {
+      scanText(trimmed)
+    }
+  }
+
   return Array.from(found)
 }
 

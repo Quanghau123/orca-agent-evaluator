@@ -140,6 +140,7 @@ export function resolveConfidence(input: {
   outcome: EvalOutcome
   testSignal: TestSignal
   buildSignal?: BuildSignal
+  taskMode?: TaskMode
   diffFiles?: number
   diffInsertions: number
   diffDeletions: number
@@ -148,6 +149,7 @@ export function resolveConfidence(input: {
   userVote?: UserVote
 }): ConfidenceLevel {
   const buildSignal = input.buildSignal ?? 'unknown'
+  const taskMode = input.taskMode ?? 'code'
   const antiTamperCount = input.antiTamperFlags?.length ?? 0
   const hasDiff =
     (input.diffFiles ?? 0) > 0 || input.diffInsertions + input.diffDeletions > 0
@@ -164,6 +166,7 @@ export function resolveConfidence(input: {
   }
   if (
     hasDiff ||
+    (taskMode === 'code' && input.outcome === 'success') ||
     input.outcome === 'failure' ||
     input.outcome === 'cancellation' ||
     input.userVote === 'up' ||
@@ -205,6 +208,7 @@ export function computeAutoScore(input: ScoreInput): {
     outcome: input.outcome,
     testSignal: input.testSignal,
     buildSignal,
+    taskMode,
     diffFiles,
     diffInsertions: input.diffInsertions,
     diffDeletions: input.diffDeletions,
@@ -506,6 +510,7 @@ function getRunConfidence(run: EvaluatedRun): ConfidenceLevel {
       outcome: run.outcome,
       testSignal: run.testSignal,
       buildSignal: run.buildSignal,
+      taskMode: run.taskMode,
       diffFiles: run.diffFiles,
       diffInsertions: run.diffInsertions,
       diffDeletions: run.diffDeletions,
