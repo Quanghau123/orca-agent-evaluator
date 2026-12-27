@@ -16,9 +16,15 @@ declare module 'node:url' {
 }
 
 declare module 'node:fs' {
+  export interface StatLike {
+    readonly size: number
+    isDirectory(): boolean
+    isFile(): boolean
+  }
   export function existsSync(path: string): boolean
   export function readdirSync(path: string): string[]
   export function readFileSync(path: string, encoding: 'utf8'): string
+  export function statSync(path: string): StatLike
 }
 
 declare module 'node:child_process' {
@@ -26,6 +32,7 @@ declare module 'node:child_process' {
     cwd?: string
     encoding?: string
     timeout?: number
+    maxBuffer?: number
     windowsHide?: boolean
     env?: Record<string, string | undefined>
   }

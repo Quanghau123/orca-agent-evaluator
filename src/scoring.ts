@@ -1,17 +1,22 @@
+import { evaluateHardCeiling } from './gates'
 import {
   ALL_TASK_TYPES,
   TASK_TYPE_LABELS,
   type AdvisorRecommendation,
   type AgentMatrixRow,
+  type AntiTamperFlag,
+  type BuildSignal,
   type ConfidenceLevel,
   type DeepEvalResult,
   type EvalOutcome,
   type EvalSnapshot,
   type EvaluatedRun,
+  type HardCeilingInfo,
   type MatrixCell,
   type ScoreBreakdown,
   type SkillImpactRow,
   type SkillVerdict,
+  type TaskMode,
   type TaskType,
   type TestSignal,
   type UserVote
@@ -25,9 +30,13 @@ export type ScoreInput = {
   loopCount: number
   durationMs: number
   totalTokens: number
+  diffFiles?: number
   diffInsertions: number
   diffDeletions: number
   testSignal: TestSignal
+  buildSignal?: BuildSignal
+  taskMode?: TaskMode
+  antiTamperFlags?: readonly AntiTamperFlag[]
   deepEval?: DeepEvalResult
 }
 
@@ -39,24 +48,48 @@ function round1(value: number): number {
   return Math.round(value * 10) / 10
 }
 
+function effectiveDiffFiles(input: {
+  diffFiles?: number
+  diffInsertions: number
+  diffDeletions: number
+}): number {
+  if (typeof input.diffFiles === 'number') return input.diffFiles
+  return input.diffInsertions + input.diffDeletions > 0 ? 1 : 0
+}
+
 /**
  * Determines how much real verification evidence backs a run's rating.
- * Formula: 'verified' when test output or DeepEval ran; 'partial' when code diff exists; else 'unverified'.
+ * Formula: 'verified' when test/build output, anti-tamper evidence, or DeepEval ran; 'partial' when code diff/failure/vote exists; else 'unverified'.
  * Warning: Prevents unverified chat/history sessions from inflating agent leaderboards.
  */
 export function resolveConfidence(input: {
   outcome: EvalOutcome
   testSignal: TestSignal
+  buildSignal?: BuildSignal
+  diffFiles?: number
   diffInsertions: number
   diffDeletions: number
+  antiTamperFlags?: readonly AntiTamperFlag[]
   deepEval?: DeepEvalResult
   userVote?: UserVote
 }): ConfidenceLevel {
-  if (input.deepEval || input.testSignal === 'pass' || input.testSignal === 'fail') {
+  const buildSignal = input.buildSignal ?? 'unknown'
+  const antiTamperCount = input.antiTamperFlags?.length ?? 0
+  const hasDiff =
+    (input.diffFiles ?? 0) > 0 || input.diffInsertions + input.diffDeletions > 0
+
+  if (
+    input.deepEval ||
+    input.testSignal === 'pass' ||
+    input.testSignal === 'fail' ||
+    buildSignal === 'pass' ||
+    buildSignal === 'fail' ||
+    antiTamperCount > 0
+  ) {
     return 'verified'
   }
   if (
-    input.diffInsertions + input.diffDeletions > 0 ||
+    hasDiff ||
     input.outcome === 'failure' ||
     input.outcome === 'cancellation' ||
     input.userVote === 'up' ||
@@ -68,8 +101,8 @@ export function resolveConfidence(input: {
 }
 
 /**
- * Computes an anti-inflation 1.0-5.0 star rating with plain-language explanations for beginners.
- * Formula: Anchor unverified runs at 3.0★; cap partial runs at 4.2★; blend DeepEval + objective signals when verified.
+ * Computes an anti-inflation 1.0-5.0 star rating with deterministic Tier-1 Hard Ceilings.
+ * Formula: Compute heuristic or DeepEval score, then enforce evaluateHardCeiling uniformly across all paths.
  * Warning: Missing telemetry (0 tokens or unknown tests) never grants bonus points.
  */
 export function computeAutoScore(input: ScoreInput): {
@@ -77,28 +110,71 @@ export function computeAutoScore(input: ScoreInput): {
   confidence: ConfidenceLevel
   reasons: string[]
   breakdown: ScoreBreakdown
+  ceilingApplied: HardCeilingInfo | null
 } {
+  const taskMode: TaskMode = input.taskMode ?? 'code'
+  const buildSignal: BuildSignal = input.buildSignal ?? 'unknown'
+  const diffFiles = effectiveDiffFiles(input)
+  const antiTamperFlags = input.antiTamperFlags ?? []
+
   const confidence = resolveConfidence({
     outcome: input.outcome,
     testSignal: input.testSignal,
+    buildSignal,
+    diffFiles,
     diffInsertions: input.diffInsertions,
     diffDeletions: input.diffDeletions,
+    antiTamperFlags,
     deepEval: input.deepEval
   })
 
-  if (confidence === 'unverified') {
+  const ceiling = evaluateHardCeiling({
+    taskMode,
+    outcome: input.outcome,
+    buildSignal,
+    testSignal: input.testSignal,
+    diffFiles,
+    diffInsertions: input.diffInsertions,
+    diffDeletions: input.diffDeletions,
+    antiTamperFlags,
+    hasDeepEval: Boolean(input.deepEval),
+    confidence
+  })
+
+  const applyCeiling = (
+    rawStars: number,
+    reasons: string[]
+  ): { stars: number; ceilingApplied: HardCeilingInfo | null } => {
+    const rounded = round1(clamp(rawStars, 1, 5))
+    if (ceiling && rounded > ceiling.cap) {
+      reasons.push(ceiling.reason)
+      return { stars: round1(ceiling.cap), ceilingApplied: ceiling }
+    }
     return {
-      score: 3.0,
+      stars: rounded,
+      ceilingApplied: ceiling
+    }
+  }
+
+  if (confidence === 'unverified') {
+    const reasons = [
+      taskMode === 'qa'
+        ? 'Phiên Q&A chưa chấm DeepEval (giữ mức trung tính 3.0★).'
+        : 'Chưa đủ bằng chứng để chấm chính xác (chưa có kết quả build/test, chưa đo được code sửa và chưa chấm DeepEval).'
+    ]
+    const capped = applyCeiling(3.0, reasons)
+    const total100 = Math.round(((capped.stars - 1) / 4) * 100)
+    return {
+      score: capped.stars,
       confidence,
-      reasons: [
-        'Chưa đủ bằng chứng để chấm chính xác (chưa có kết quả test, chưa đo được code sửa và chưa chấm DeepEval).'
-      ],
+      reasons,
+      ceilingApplied: capped.ceilingApplied,
       breakdown: {
         outcomePts: 20,
         cleanlinessPts: 15,
         tokenPts: 10,
         speedPts: 5,
-        total100: 50,
+        total100,
         voteDelta: 0
       }
     }
@@ -106,9 +182,17 @@ export function computeAutoScore(input: ScoreInput): {
 
   const reasons: string[] = []
 
-  // When DeepEval verified result is available, anchor star rating directly to DeepEval.
+  // When DeepEval verified result is available, anchor star rating to DeepEval + deterministic gates.
   if (input.deepEval) {
     let stars = input.deepEval.stars
+    if (input.outcome === 'failure') {
+      stars = clamp(stars - 1.2, 1, 5)
+      reasons.push('Agent báo thất bại')
+    } else if (input.outcome === 'cancellation' || input.outcome === 'interruption') {
+      stars = clamp(stars - 0.8, 1, 5)
+      reasons.push('Phiên bị dừng hoặc hủy giữa chừng')
+    }
+
     if (input.testSignal === 'pass') {
       stars = clamp(stars + 0.2, 1, 5)
       reasons.push('Chạy kiểm thử (test) đạt')
@@ -116,6 +200,15 @@ export function computeAutoScore(input: ScoreInput): {
       stars = clamp(stars - 0.8, 1, 5)
       reasons.push('Chạy kiểm thử (test) bị lỗi')
     }
+
+    if (buildSignal === 'pass' && input.testSignal !== 'pass') {
+      stars = clamp(stars + 0.1, 1, 5)
+      reasons.push('Build / typecheck đạt')
+    } else if (buildSignal === 'fail') {
+      stars = clamp(stars - 0.6, 1, 5)
+      reasons.push('Build / typecheck bị lỗi')
+    }
+
     if (!input.firstPass && input.reworkCount > 0) {
       stars = clamp(stars - Math.min(1.0, input.reworkCount * 0.4), 1, 5)
       reasons.push(`Phải nhắc sửa lại ${input.reworkCount} lần`)
@@ -124,15 +217,19 @@ export function computeAutoScore(input: ScoreInput): {
       stars = clamp(stars - Math.min(0.6, input.loopCount * 0.2), 1, 5)
       reasons.push(`Bị lặp lệnh ${input.loopCount} lần`)
     }
+    if (antiTamperFlags.length > 0) {
+      reasons.push(`Cảnh báo anti-tamper: ${antiTamperFlags[0].message}`)
+    }
 
-    stars = round1(stars)
-    const total100 = Math.round(((stars - 1) / 4) * 100)
     reasons.unshift(`DeepEval chấm ${input.deepEval.stars.toFixed(1)}★`)
+    const capped = applyCeiling(stars, reasons)
+    const total100 = Math.round(((capped.stars - 1) / 4) * 100)
 
     return {
-      score: stars,
+      score: capped.stars,
       confidence: 'verified',
       reasons,
+      ceilingApplied: capped.ceilingApplied,
       breakdown: {
         outcomePts: Math.round((total100 / 100) * 40),
         cleanlinessPts: Math.round((total100 / 100) * 25),
@@ -144,7 +241,7 @@ export function computeAutoScore(input: ScoreInput): {
     }
   }
 
-  // 1. Outcome & test verification (0..40)
+  // 1. Outcome & build/test verification (0..40)
   let outcomePts = 20
   if (input.outcome === 'success') {
     outcomePts = 32
@@ -165,8 +262,19 @@ export function computeAutoScore(input: ScoreInput): {
   } else if (input.testSignal === 'fail') {
     outcomePts = Math.max(0, outcomePts - 14)
     reasons.push('Test chạy bị lỗi')
-  } else {
-    reasons.push('Chưa thấy log chạy test')
+  } else if (buildSignal === 'pass') {
+    outcomePts = Math.min(38, outcomePts + 5)
+    reasons.push('Build / typecheck đạt (chưa thấy log unit test)')
+  } else if (buildSignal === 'fail') {
+    outcomePts = Math.max(0, outcomePts - 12)
+    reasons.push('Build / typecheck bị lỗi')
+  } else if (taskMode === 'code') {
+    reasons.push('Chưa thấy log chạy build/test')
+  }
+
+  if (buildSignal === 'fail' && input.testSignal === 'pass') {
+    outcomePts = Math.max(0, outcomePts - 12)
+    reasons.push('Build / typecheck bị lỗi')
   }
 
   // 2. First-pass & loop cleanliness (0..25)
@@ -220,17 +328,14 @@ export function computeAutoScore(input: ScoreInput): {
   }
 
   const total100 = clamp(outcomePts + cleanlinessPts + tokenPts + speedPts, 0, 100)
-  let stars = round1(1 + (total100 / 100) * 4)
-
-  // Cap partial runs so unverified diffs cannot outrank test/DeepEval-verified runs.
-  if (confidence === 'partial' && stars > 4.2) {
-    stars = 4.2
-  }
+  const rawStars = 1 + (total100 / 100) * 4
+  const capped = applyCeiling(rawStars, reasons)
 
   return {
-    score: stars,
+    score: capped.stars,
     confidence,
     reasons,
+    ceilingApplied: capped.ceilingApplied,
     breakdown: {
       outcomePts,
       cleanlinessPts,
@@ -243,14 +348,22 @@ export function computeAutoScore(input: ScoreInput): {
 }
 
 /**
- * Applies optional user thumb vote adjustment on top of the objective auto score.
- * Formula: 'up' adds +0.5 (capped at 5.0), 'down' subtracts -0.8 (floored at 1.0).
- * Warning: Keeps autoScore untouched so users can toggle votes reversibly.
+ * Applies optional user thumb vote adjustment on top of the objective auto score, respecting Hard Ceilings.
+ * Formula: 'up' adds +0.5 (capped at min(5.0, ceilingCap)), 'down' subtracts -0.8 (floored at 1.0).
+ * Warning: Keeps autoScore untouched so users can toggle votes reversibly without bypassing Tier-1 gates.
  */
-export function applyUserVote(autoScore: number, vote: UserVote): number {
-  if (vote === 'up') return round1(clamp(autoScore + 0.5, 1, 5))
-  if (vote === 'down') return round1(clamp(autoScore - 0.8, 1, 5))
-  return round1(clamp(autoScore, 1, 5))
+export function applyUserVote(
+  autoScore: number,
+  vote: UserVote,
+  ceilingCap?: number | null
+): number {
+  const upperBound =
+    typeof ceilingCap === 'number' && Number.isFinite(ceilingCap)
+      ? Math.min(5, Math.max(1, ceilingCap))
+      : 5
+  if (vote === 'up') return round1(clamp(autoScore + 0.5, 1, upperBound))
+  if (vote === 'down') return round1(clamp(autoScore - 0.8, 1, upperBound))
+  return round1(clamp(autoScore, 1, upperBound))
 }
 
 function emptyCell(): MatrixCell {
@@ -274,8 +387,11 @@ function getRunConfidence(run: EvaluatedRun): ConfidenceLevel {
     resolveConfidence({
       outcome: run.outcome,
       testSignal: run.testSignal,
+      buildSignal: run.buildSignal,
+      diffFiles: run.diffFiles,
       diffInsertions: run.diffInsertions,
       diffDeletions: run.diffDeletions,
+      antiTamperFlags: run.antiTamperFlags,
       deepEval: run.deepEval,
       userVote: run.userVote
     })
@@ -429,7 +545,9 @@ export function buildEvalSnapshot(
 
     const top = candidates[0]
     const mins =
-      top.cell.avgDurationMs !== null ? ` · trung bình ${round1(top.cell.avgDurationMs / 60_000)} phút` : ''
+      top.cell.avgDurationMs !== null
+        ? ` · trung bình ${round1(top.cell.avgDurationMs / 60_000)} phút`
+        : ''
     recommendations[taskType] = {
       taskType,
       recommendedAgent: top.agent,

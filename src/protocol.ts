@@ -2,6 +2,8 @@ export {}
 
 export type TaskType = 'bugfix' | 'feature' | 'refactor' | 'ui' | 'review' | 'ops'
 
+export type TaskMode = 'code' | 'qa'
+
 export type EvalOutcome =
   | 'success'
   | 'failure'
@@ -12,11 +14,46 @@ export type EvalOutcome =
 
 export type TestSignal = 'pass' | 'fail' | 'unknown'
 
+export type BuildSignal = 'pass' | 'fail' | 'unknown'
+
 export type UserVote = 'up' | 'down' | null
 
 export type ConfidenceLevel = 'verified' | 'partial' | 'unverified'
 
-export type DeepEvalProvider = 'openai' | 'gemini'
+export type DeepEvalProvider = 'openai' | 'gemini' | 'anthropic'
+
+export type ModelFamily = 'openai' | 'google' | 'anthropic' | 'unknown'
+
+export type AntiTamperCode =
+  | 'test_skipped'
+  | 'assertions_removed'
+  | 'checks_disabled'
+  | 'bugfix_test_only'
+
+export type AntiTamperFlag = {
+  code: AntiTamperCode
+  severity: 'high' | 'medium'
+  message: string
+  file?: string
+}
+
+export type HardCeilingInfo = {
+  cap: number
+  reason: string
+}
+
+export type DeepEvalDimensionScore = {
+  score01: number
+  reason: string
+  evidences: string[]
+  redFlags: string[]
+}
+
+export type DeepEvalDimensions = {
+  taskCompletion: DeepEvalDimensionScore
+  groundedClaims: DeepEvalDimensionScore
+  diffHygiene?: DeepEvalDimensionScore | null
+}
 
 export type DeepEvalResult = {
   score01: number
@@ -24,6 +61,17 @@ export type DeepEvalResult = {
   reason: string
   metric: string
   evaluatedAt: number
+  dimensions?: DeepEvalDimensions
+  judgeProvider?: DeepEvalProvider
+  judgeModel?: string
+  crossFamily?: boolean
+  biasWarning?: string | null
+}
+
+export type ProviderKeyStatus = {
+  provider: DeepEvalProvider
+  model: string
+  hasApiKey: boolean
 }
 
 export type DeepEvalConfigStatus = {
@@ -33,6 +81,8 @@ export type DeepEvalConfigStatus = {
   provider: DeepEvalProvider
   model: string
   hasApiKey: boolean
+  configuredProviders?: DeepEvalProvider[]
+  providerStatuses?: ProviderKeyStatus[]
   ready: boolean
 }
 
@@ -54,6 +104,7 @@ export type EvaluatedRun = {
   workspaceName: string
   title: string
   taskType: TaskType
+  taskMode?: TaskMode
   skillsUsed: string[]
   outcome: EvalOutcome
   firstPass: boolean
@@ -67,6 +118,15 @@ export type EvaluatedRun = {
   diffInsertions: number
   diffDeletions: number
   testSignal: TestSignal
+  buildSignal?: BuildSignal
+  antiTamperFlags?: AntiTamperFlag[]
+  ceilingApplied?: HardCeilingInfo | null
+  fullPrompt?: string
+  commandLogs?: string
+  diffPatchExcerpt?: string
+  changedFiles?: string[]
+  baselineSha?: string | null
+  afterSha?: string | null
   autoScore: number
   finalScore: number
   confidence?: ConfidenceLevel
@@ -155,8 +215,13 @@ export const TASK_TYPE_LABELS: Record<TaskType, string> = {
   feature: 'New Feature',
   refactor: 'Refactor',
   ui: 'UI / Frontend',
-  review: 'Review / Test',
+  review: 'Review / Q&A / Test',
   ops: 'Ops / Debug'
+}
+
+export const TASK_MODE_LABELS: Record<TaskMode, string> = {
+  code: 'Code (Sửa mã)',
+  qa: 'Q&A (Chỉ đọc)'
 }
 
 export const ALL_TASK_TYPES: readonly TaskType[] = [
@@ -168,12 +233,25 @@ export const ALL_TASK_TYPES: readonly TaskType[] = [
   'ops'
 ]
 
+export const ALL_DEEPEVAL_PROVIDERS: readonly DeepEvalProvider[] = [
+  'openai',
+  'gemini',
+  'anthropic'
+]
+
+export const DEFAULT_DEEPEVAL_MODELS: Record<DeepEvalProvider, string> = {
+  openai: 'gpt-4o-mini',
+  gemini: 'gemini-3.5-flash-lite',
+  anthropic: 'claude-3-5-haiku-latest'
+}
+
 declare module 'orca' {
   interface PluginRequests {
     'eval.getSnapshot': { output: EvalSnapshot }
     'eval.syncSessions': { output: EvalSnapshot }
     'eval.voteRun': { input: { runId: string; vote: UserVote }; output: EvalSnapshot }
     'eval.overrideTaskType': { input: { runId: string; taskType: TaskType }; output: EvalSnapshot }
+    'eval.overrideTaskMode': { input: { runId: string; taskMode: TaskMode }; output: EvalSnapshot }
     'eval.saveDeepEvalConfig': {
       input: { provider: DeepEvalProvider; model?: string; apiKey?: string }
       output: EvalSnapshot
