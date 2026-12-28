@@ -17,13 +17,12 @@ import {
   normalizeAgentName
 } from './classifier'
 import {
-  detectDeepEvalEnvironment,
-  detectProviderFromApiKey,
-  executeDeepEvalForRun,
+  buildCliJudgeExecutionPlan,
+  detectCliJudges,
+  executeCliJudgeForRun,
   readTranscriptTrajectoryForEval,
-  selectCrossFamilyJudge,
-  type DeepEvalEnvProbe,
-  type RunDeepEvalParams
+  type CliJudgeEnvProbe,
+  type RunCliJudgeParams
 } from './deepeval'
 import { detectAntiTamperSignals, evaluateHardCeiling } from './gates'
 import {
@@ -40,20 +39,18 @@ import {
   type LocalTranscriptTelemetry
 } from './git'
 import {
-  ALL_DEEPEVAL_PROVIDERS,
   ALL_FEEDBACK_TAGS,
-  DEFAULT_DEEPEVAL_MODELS,
+  JUDGE_MODE_LABELS,
   type AntiTamperFlag,
   type BuildSignal,
   type CalibrationCase,
   type DeepEvalConfigStatus,
-  type DeepEvalProvider,
   type DeepEvalResult,
   type EvalOutcome,
   type EvalSnapshot,
   type EvaluatedRun,
   type FeedbackReasonTag,
-  type ProviderKeyStatus,
+  type JudgeSelectionMode,
   type TaskMode,
   type TaskType,
   type TestSignal,
@@ -75,7 +72,7 @@ const STORAGE_RUNS_KEY = 'eval.runs.v1'
 const STORAGE_SYNC_TS_KEY = 'eval.lastSyncedAt.v1'
 const STORAGE_DEEPEVAL_CFG_KEY = 'eval.deepeval.v1'
 const STORAGE_CALIBRATION_KEY = 'eval.calibration.v1'
-const SECRET_DEEPEVAL_KEY_PREFIX = 'deepeval:apiKey:'
+const CLI_PROBE_CACHE_TTL_MS = 30_000
 const REWORK_WINDOW_MS = 10 * 60_000
 const MAX_HISTORY_DURATION_MS = 2 * 60 * 60_000
 const MAX_STORED_RUNS = 200
@@ -127,8 +124,8 @@ export type WorkerDeps = {
   readSessionTelemetry?: (sessionId: string) => LocalTranscriptTelemetry | null
   readSessionRealTitle?: (sessionId: string) => string | null
   readSessionTrajectory?: (sessionId: string | null) => TrajectorySummary | null
-  detectDeepEval?: () => Promise<DeepEvalEnvProbe>
-  runDeepEval?: (params: RunDeepEvalParams) => Promise<DeepEvalResult>
+  detectCliJudges?: () => Promise<CliJudgeEnvProbe>
+  runCliJudge?: (params: RunCliJudgeParams) => Promise<DeepEvalResult>
   now?: () => number
 }
 
@@ -136,27 +133,11 @@ function createRunId(): string {
   return `run_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`
 }
 
-function normalizeProvider(raw: unknown): DeepEvalProvider {
-  if (raw === 'gemini' || raw === 'anthropic') return raw
-  return 'openai'
-}
-
-function sanitizeModelForProvider(provider: DeepEvalProvider, rawModel?: string): string {
-  const defaultModel = DEFAULT_DEEPEVAL_MODELS[provider]
-  const clean = (rawModel ?? '').trim() || defaultModel
-  if (
-    provider === 'gemini' &&
-    (clean.startsWith('gpt-') || clean.startsWith('claude-') || clean === 'gemini-2.5-flash')
-  ) {
-    return DEFAULT_DEEPEVAL_MODELS.gemini
+function normalizeJudgeMode(raw: unknown): JudgeSelectionMode {
+  if (raw === 'agy' || raw === 'claude' || raw === 'codex' || raw === 'auto') {
+    return raw
   }
-  if (provider === 'openai' && (clean.startsWith('gemini-') || clean.startsWith('claude-'))) {
-    return DEFAULT_DEEPEVAL_MODELS.openai
-  }
-  if (provider === 'anthropic' && (clean.startsWith('gpt-') || clean.startsWith('gemini-'))) {
-    return DEFAULT_DEEPEVAL_MODELS.anthropic
-  }
-  return clean
+  return 'auto'
 }
 
 function normalizeAntiTamperFlags(raw: unknown): AntiTamperFlag[] | undefined {
@@ -524,8 +505,9 @@ export function createWorker(deps: WorkerDeps = {}) {
   const getSessionSkills = deps.readSessionSkills ?? readSkillsFromLocalSessionTranscript
   const getSessionRealTitle = deps.readSessionRealTitle ?? readCodexRealTitle
   const getSessionTrajectory = deps.readSessionTrajectory ?? readTranscriptTrajectoryForEval
-  const probeDeepEval = deps.detectDeepEval ?? detectDeepEvalEnvironment
-  const execDeepEval = deps.runDeepEval ?? executeDeepEvalForRun
+  const probeCliJudges = deps.detectCliJudges ?? detectCliJudges
+  const execCliJudge = deps.runCliJudge ?? executeCliJudgeForRun
+  const useCliProbeCache = !deps.detectCliJudges
   const now = deps.now ?? (() => Date.now())
 
   type ResolvedSessionTelemetry = LocalTranscriptTelemetry & { hasTranscript: boolean }
@@ -579,6 +561,7 @@ export function createWorker(deps: WorkerDeps = {}) {
   return function activate(orca: OrcaWorkerApi): void {
     let lastNotice: string | null = null
     let lastSyncedAt: number | null = null
+    let cachedCliProbe: { probe: CliJudgeEnvProbe; at: number } | null = null
     const tracesByTerminalId = new Map<string, ActiveTrace>()
     const tracesByPaneKey = new Map<string, ActiveTrace>()
     const lastSessionByTerminalId = new Map<string, string>()
@@ -619,94 +602,46 @@ export function createWorker(deps: WorkerDeps = {}) {
       }
     }
 
-    const readDeepEvalConfig = async (): Promise<{
-      provider: DeepEvalProvider
-      model: string
-      models: Record<DeepEvalProvider, string>
-    }> => {
+    const readJudgeConfig = async (): Promise<{ judgeMode: JudgeSelectionMode }> => {
       const raw = await orca.storage.get(STORAGE_DEEPEVAL_CFG_KEY)
       const rec =
         typeof raw === 'object' && raw !== null && !Array.isArray(raw)
-          ? (raw as { provider?: unknown; model?: unknown; models?: Record<string, unknown> })
+          ? (raw as { judgeMode?: unknown })
           : {}
-      const provider = normalizeProvider(rec.provider)
-      const rawModels =
-        typeof rec.models === 'object' && rec.models !== null && !Array.isArray(rec.models)
-          ? rec.models
-          : {}
-
-      const models: Record<DeepEvalProvider, string> = {
-        openai: sanitizeModelForProvider(
-          'openai',
-          typeof rawModels.openai === 'string'
-            ? rawModels.openai
-            : provider === 'openai' && typeof rec.model === 'string'
-              ? rec.model
-              : undefined
-        ),
-        gemini: sanitizeModelForProvider(
-          'gemini',
-          typeof rawModels.gemini === 'string'
-            ? rawModels.gemini
-            : provider === 'gemini' && typeof rec.model === 'string'
-              ? rec.model
-              : undefined
-        ),
-        anthropic: sanitizeModelForProvider(
-          'anthropic',
-          typeof rawModels.anthropic === 'string'
-            ? rawModels.anthropic
-            : provider === 'anthropic' && typeof rec.model === 'string'
-              ? rec.model
-              : undefined
-        )
-      }
-
-      return { provider, model: models[provider], models }
+      return { judgeMode: normalizeJudgeMode(rec.judgeMode) }
     }
 
-    const getDeepEvalStatus = async (): Promise<DeepEvalConfigStatus> => {
-      const [probe, cfg] = await Promise.all([probeDeepEval(), readDeepEvalConfig()])
-      const providerStatuses: ProviderKeyStatus[] = await Promise.all(
-        ALL_DEEPEVAL_PROVIDERS.map(async (prov) => {
-          let hasKey = false
-          try {
-            const keyVal = await orca.secrets.get(`${SECRET_DEEPEVAL_KEY_PREFIX}${prov}`)
-            hasKey = Boolean(keyVal && keyVal.trim())
-          } catch {
-            hasKey = false
-          }
-          return {
-            provider: prov,
-            model: cfg.models[prov],
-            hasApiKey: hasKey
-          }
-        })
-      )
-      const configuredProviders = providerStatuses
-        .filter((s) => s.hasApiKey)
-        .map((s) => s.provider)
-      const primaryHasKey =
-        providerStatuses.find((s) => s.provider === cfg.provider)?.hasApiKey ?? false
+    const getCliProbe = async (forceRefresh = false): Promise<CliJudgeEnvProbe> => {
+      const ts = now()
+      if (
+        useCliProbeCache &&
+        !forceRefresh &&
+        cachedCliProbe &&
+        ts - cachedCliProbe.at < CLI_PROBE_CACHE_TTL_MS
+      ) {
+        return cachedCliProbe.probe
+      }
+      const probe = await probeCliJudges()
+      cachedCliProbe = { probe, at: ts }
+      return probe
+    }
 
+    const getDeepEvalStatus = async (forceRefresh = false): Promise<DeepEvalConfigStatus> => {
+      const [probe, cfg] = await Promise.all([getCliProbe(forceRefresh), readJudgeConfig()])
       return {
-        pythonAvailable: probe.pythonAvailable,
-        pythonVersion: probe.pythonVersion,
-        deepevalInstalled: probe.deepevalInstalled,
-        provider: cfg.provider,
-        model: cfg.model,
-        hasApiKey: primaryHasKey || configuredProviders.length > 0,
-        configuredProviders,
-        providerStatuses,
-        ready: probe.pythonAvailable && probe.deepevalInstalled && configuredProviders.length > 0
+        judgeMode: cfg.judgeMode,
+        availableClis: probe.availableClis,
+        cliStatuses: probe.cliStatuses,
+        ready: probe.availableClis.length > 0,
+        singleCliFallback: probe.availableClis.length === 1
       }
     }
 
-    const buildAndSyncUi = async (): Promise<EvalSnapshot> => {
+    const buildAndSyncUi = async (options?: { forceRefreshCli?: boolean }): Promise<EvalSnapshot> => {
       const [runs, rawSyncTs, deepEvalStatus, calibrationCases] = await Promise.all([
         readStoredRuns(orca),
         orca.storage.get(STORAGE_SYNC_TS_KEY),
-        getDeepEvalStatus(),
+        getDeepEvalStatus(options?.forceRefreshCli ?? false),
         readStoredCalibrationCases(orca)
       ])
       if (typeof rawSyncTs === 'number') {
@@ -1039,7 +974,7 @@ export function createWorker(deps: WorkerDeps = {}) {
       } else {
         lastNotice = 'Không có phiên chạy mới nào cần đồng bộ.'
       }
-      return buildAndSyncUi()
+      return buildAndSyncUi({ forceRefreshCli: true })
     }
 
     const startOrReuseTrace = async (params: {
@@ -1524,72 +1459,40 @@ export function createWorker(deps: WorkerDeps = {}) {
 
     orca.panels.handle(
       'eval.saveDeepEvalConfig',
-      async ({
-        provider,
-        model,
-        apiKey
-      }: {
-        provider: DeepEvalProvider
-        model?: string
-        apiKey?: string
-      }) => {
-        const prevCfg = await readDeepEvalConfig()
-        const trimmedKey = (apiKey ?? '').trim()
-        const detectedFromKey = detectProviderFromApiKey(trimmedKey)
-        const cleanProvider: DeepEvalProvider = detectedFromKey ?? normalizeProvider(provider)
-        const cleanModel = sanitizeModelForProvider(
-          cleanProvider,
-          model?.trim() || prevCfg.models[cleanProvider]
-        )
-
-        const nextModels: Record<DeepEvalProvider, string> = {
-          ...prevCfg.models,
-          [cleanProvider]: cleanModel
-        }
-
+      async ({ judgeMode }: { judgeMode: JudgeSelectionMode }) => {
+        const cleanMode = normalizeJudgeMode(judgeMode)
         await orca.storage.set(STORAGE_DEEPEVAL_CFG_KEY, {
-          provider: cleanProvider,
-          model: cleanModel,
-          models: nextModels
+          judgeMode: cleanMode
         })
-
-        if (trimmedKey) {
-          await orca.secrets.set(`${SECRET_DEEPEVAL_KEY_PREFIX}${cleanProvider}`, trimmedKey)
-        }
-
-        lastNotice = `Đã lưu cấu hình DeepEval (${cleanProvider} · ${cleanModel}).`
-        return buildAndSyncUi()
+        lastNotice = `Đã lưu chế độ AI Judge: ${JUDGE_MODE_LABELS[cleanMode]}.`
+        return buildAndSyncUi({ forceRefreshCli: true })
       }
     )
 
+    orca.panels.handle('eval.refreshCliJudges', async () => {
+      const status = await getDeepEvalStatus(true)
+      lastNotice =
+        status.availableClis.length > 0
+          ? `Đã quét CLI Judge: có sẵn ${status.availableClis.join(', ')}${status.singleCliFallback ? ' (chỉ có 1 CLI — sẽ tự fallback cùng họ khi cần)' : ''}.`
+          : 'Không tìm thấy CLI Judge nào (agy, claude, codex) trên máy.'
+      return buildAndSyncUi()
+    })
+
     orca.panels.handle('eval.runDeepEval', async ({ runId }: { runId: string }) => {
-      const status = await getDeepEvalStatus()
-      if (!status.pythonAvailable) {
-        throw new Error('Không tìm thấy Python trên máy. Hãy cài Python 3.10+ trước.')
-      }
-      if (!status.deepevalInstalled) {
-        throw new Error('Chưa cài gói deepeval. Hãy chạy: pip install deepeval')
+      let status = await getDeepEvalStatus()
+      if (status.availableClis.length === 0) {
+        status = await getDeepEvalStatus(true)
       }
 
       const runs = await readStoredRuns(orca)
       const target = runs.find((r) => r.id === runId)
       if (!target) {
-        throw new Error('Không tìm thấy phiên chạy cần chấm DeepEval.')
+        throw new Error('Không tìm thấy phiên chạy cần chấm AI Judge.')
       }
 
-      const configuredEntries = (status.providerStatuses ?? []).filter((s) => s.hasApiKey)
-      const routing = selectCrossFamilyJudge(target.agent, configuredEntries, status.provider)
-      if (!routing) {
-        throw new Error(
-          `Chưa có API Key cho DeepEval. Hãy nhập ít nhất 1 API Key (OpenAI, Gemini hoặc Anthropic) trong mục Cấu hình DeepEval.`
-        )
-      }
-
-      const apiKey = await orca.secrets.get(`${SECRET_DEEPEVAL_KEY_PREFIX}${routing.provider}`)
-      if (!apiKey || !apiKey.trim()) {
-        throw new Error(
-          `Chưa có API Key cho ${routing.provider}. Hãy nhập API Key trong mục Cấu hình DeepEval.`
-        )
+      const plan = buildCliJudgeExecutionPlan(target.agent, status.availableClis, status.judgeMode)
+      if (!plan.ok) {
+        throw new Error(plan.message)
       }
 
       const storedCases = await readStoredCalibrationCases(orca)
@@ -1603,28 +1506,53 @@ export function createWorker(deps: WorkerDeps = {}) {
         3
       )
 
-      const rawDeepEval = await execDeepEval({
-        run: target,
-        provider: routing.provider,
-        model: routing.model,
-        apiKey: apiKey.trim(),
-        crossFamily: routing.crossFamily,
-        biasWarning: routing.biasWarning,
-        calibrationExamples,
-        now: now()
-      })
+      let rawDeepEval: DeepEvalResult | null = null
+      let chosenRouting = plan.candidates[0]
+      const failures: string[] = []
+
+      for (const candidate of plan.candidates) {
+        try {
+          rawDeepEval = await execCliJudge({
+            run: target,
+            cli: candidate.cli,
+            crossFamily: candidate.crossFamily,
+            singleCliFallback: candidate.singleCliFallback,
+            biasWarning: candidate.biasWarning,
+            calibrationExamples,
+            now: now()
+          })
+          chosenRouting = candidate
+          break
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err)
+          failures.push(`${candidate.cli}: ${msg}`)
+        }
+      }
+
+      if (!rawDeepEval) {
+        throw new Error(
+          failures.length === 1
+            ? failures[0]
+            : `Không thể chấm AI Judge qua các CLI khả dụng (${failures.join(' | ')})`
+        )
+      }
+
+      const routing = chosenRouting
 
       const deepEval: DeepEvalResult = {
         ...rawDeepEval,
-        judgeProvider: rawDeepEval.judgeProvider ?? routing.provider,
-        judgeModel: rawDeepEval.judgeModel ?? routing.model,
+        judgeCli: rawDeepEval.judgeCli ?? routing.cli,
+        judgeProvider: rawDeepEval.judgeProvider ?? routing.cli,
+        judgeModel: rawDeepEval.judgeModel ?? `${routing.cli} CLI`,
         crossFamily: rawDeepEval.crossFamily ?? routing.crossFamily,
+        singleCliFallback: rawDeepEval.singleCliFallback ?? routing.singleCliFallback,
         biasWarning:
           rawDeepEval.biasWarning !== undefined ? rawDeepEval.biasWarning : routing.biasWarning
       }
 
       const enrichedTrajectory =
-        target.trajectory ?? (target.sessionId ? getSessionTrajectory(target.sessionId) ?? undefined : undefined)
+        target.trajectory ??
+        (target.sessionId ? getSessionTrajectory(target.sessionId) ?? undefined : undefined)
       const tokenMedians = computeWorkspaceTokenMedians(runs)
       const alignment = computeJudgeAlignmentMetrics(runs, storedCases.length)
 
@@ -1646,10 +1574,14 @@ export function createWorker(deps: WorkerDeps = {}) {
       const updated = runs.map((r) => (r.id === runId ? rescoredTarget : r))
       await saveStoredRuns(orca, updated)
       await syncCalibrationStore(orca, updated)
-      const biasNote = routing.crossFamily ? ' (Cross-Family)' : ' (cùng họ model)'
+      const biasNote = routing.crossFamily
+        ? 'Cross-Family'
+        : routing.singleCliFallback
+          ? 'Fallback 1 CLI cùng họ'
+          : 'cùng họ model'
       const calNote =
         calibrationExamples.length > 0 ? ` · ${calibrationExamples.length} mẫu hiệu chuẩn` : ''
-      lastNotice = `DeepEval [${routing.provider}${biasNote}${calNote}] đã chấm "${target.title}": ${rescoredTarget.finalScore.toFixed(1)}★.`
+      lastNotice = `AI Judge [${routing.cli} · ${biasNote}${calNote}] đã chấm "${target.title}": ${rescoredTarget.finalScore.toFixed(1)}★.`
       return buildAndSyncUi()
     })
 

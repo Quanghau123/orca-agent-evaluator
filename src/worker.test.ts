@@ -18,10 +18,12 @@ import {
   isValidSkillName
 } from './classifier'
 import {
+  buildCliJudgeJsonSchema,
+  buildCliJudgePrompt,
   buildEvidencePacketForRun,
-  detectProviderFromApiKey,
   extractEvidenceFromTranscript,
-  selectCrossFamilyJudge
+  parseCliJudgeOutput,
+  selectCliJudge
 } from './deepeval'
 import { detectAntiTamperSignals } from './gates'
 import {
@@ -500,52 +502,53 @@ test('P1.1 & P1.3: Unified Evidence Extractor parses Antigravity/Codex/Claude co
   assert.ok(packet.commandLogs.includes('Found 0 errors.'))
   assert.ok(packet.commandLogs.includes('orca plugin test .'))
 
-  // Provider key prefix detection (Anthropic sk-ant- before OpenAI sk-)
-  assert.equal(detectProviderFromApiKey('sk-ant-api03-abc'), 'anthropic')
-  assert.equal(detectProviderFromApiKey('sk-proj-abc'), 'openai')
-  assert.equal(detectProviderFromApiKey('AIzaSyTest123'), 'gemini')
-  assert.equal(detectProviderFromApiKey('AQ.Test123'), 'gemini')
+  // Cross-Family CLI Judge routing (Auto mode)
+  const all3 = ['agy', 'claude', 'codex'] as const
+  const forCodex = selectCliJudge('codex', all3, 'auto')
+  assert.equal(forCodex.ok, true)
+  if (forCodex.ok) {
+    assert.equal(forCodex.cli, 'claude')
+    assert.equal(forCodex.crossFamily, true)
+    assert.equal(forCodex.singleCliFallback, false)
+    assert.equal(forCodex.biasWarning, null)
+  }
 
-  // Cross-Family Judge routing
-  const multi = [
-    { provider: 'openai' as const, model: 'gpt-4o-mini' },
-    { provider: 'gemini' as const, model: 'gemini-3.5-flash-lite' }
-  ]
-  const forCodex = selectCrossFamilyJudge('codex', multi, 'openai')
-  assert.equal(forCodex?.provider, 'gemini')
-  assert.equal(forCodex?.crossFamily, true)
-  assert.equal(forCodex?.biasWarning, null)
+  const forAntigravity = selectCliJudge('antigravity', ['agy', 'codex'], 'auto')
+  assert.equal(forAntigravity.ok, true)
+  if (forAntigravity.ok) {
+    assert.equal(forAntigravity.cli, 'codex')
+    assert.equal(forAntigravity.crossFamily, true)
+    assert.equal(forAntigravity.biasWarning, null)
+  }
 
-  const forAntigravity = selectCrossFamilyJudge('antigravity', multi, 'gemini')
-  assert.equal(forAntigravity?.provider, 'openai')
-  assert.equal(forAntigravity?.crossFamily, true)
+  const forClaude = selectCliJudge('claude', ['claude', 'agy'], 'auto')
+  assert.equal(forClaude.ok, true)
+  if (forClaude.ok) {
+    assert.equal(forClaude.cli, 'agy')
+    assert.equal(forClaude.crossFamily, true)
+    assert.equal(forClaude.biasWarning, null)
+  }
 
-  const forClaude = selectCrossFamilyJudge(
-    'claude',
-    [
-      { provider: 'anthropic', model: 'claude-3-5-haiku-latest' },
-      { provider: 'openai', model: 'gpt-4o-mini' }
-    ],
-    'anthropic'
-  )
-  assert.equal(forClaude?.provider, 'openai')
-  assert.equal(forClaude?.crossFamily, true)
-
-  // Same-family fallback emits biasWarning
-  const sameFamily = selectCrossFamilyJudge(
-    'codex',
-    [{ provider: 'openai', model: 'gpt-4o-mini' }],
-    'openai'
-  )
-  assert.equal(sameFamily?.provider, 'openai')
-  assert.equal(sameFamily?.crossFamily, false)
-  assert.ok(sameFamily?.biasWarning && sameFamily.biasWarning.includes('cùng họ'))
+  // Single-CLI graceful fallback emits mild biasWarning and NEVER blocks
+  const singleCodex = selectCliJudge('codex', ['codex'], 'auto')
+  assert.equal(singleCodex.ok, true)
+  if (singleCodex.ok) {
+    assert.equal(singleCodex.cli, 'codex')
+    assert.equal(singleCodex.crossFamily, false)
+    assert.equal(singleCodex.singleCliFallback, true)
+    assert.ok(singleCodex.biasWarning && singleCodex.biasWarning.includes('cùng họ'))
+  }
 })
 
-test('worker tracks hooks, fixes firstPass on failure, enforces hard ceilings, overrides taskMode, and routes Cross-Family DeepEval', async () => {
+test('worker tracks hooks, fixes firstPass on failure, enforces hard ceilings, overrides taskMode, and routes Cross-Family CLI Judge', async () => {
   let clock = 1_000_000
   let diffState = { files: 0, insertions: 0, deletions: 0 }
-  const deepEvalCalls: { agent: string; provider: string; crossFamily?: boolean }[] = []
+  const cliJudgeCalls: {
+    agent: string
+    cli: string
+    crossFamily?: boolean
+    singleCliFallback?: boolean
+  }[] = []
 
   const host = mockHost({
     results: {
@@ -605,23 +608,33 @@ test('worker tracks hooks, fixes firstPass on failure, enforces hard ceilings, o
       default: createWorker({
         now: () => clock,
         readDiffStats: async () => diffState,
-        detectDeepEval: async () => ({
-          pythonAvailable: true,
-          pythonVersion: 'Python 3.14.4',
-          deepevalInstalled: true
+        detectCliJudges: async () => ({
+          availableClis: ['agy', 'claude', 'codex'],
+          cliStatuses: [
+            { cli: 'agy', available: true, version: '1.6.4' },
+            { cli: 'claude', available: true, version: '2.1.358' },
+            { cli: 'codex', available: true, version: '0.180.0' }
+          ]
         }),
-        runDeepEval: async (params): Promise<DeepEvalResult> => {
-          deepEvalCalls.push({
+        runCliJudge: async (params): Promise<DeepEvalResult> => {
+          cliJudgeCalls.push({
             agent: params.run.agent,
-            provider: params.provider,
-            crossFamily: params.crossFamily
+            cli: params.cli,
+            crossFamily: params.crossFamily,
+            singleCliFallback: params.singleCliFallback
           })
           return {
             score01: 0.9,
             stars: 4.6,
             reason: 'Hoàn thành chính xác và có kiểm tra code.',
-            metric: 'DeepEval 3D GEval',
+            metric: `CLI Judge 3D (${params.cli})`,
             evaluatedAt: clock,
+            judgeCli: params.cli,
+            judgeProvider: params.cli,
+            judgeModel: `${params.cli} CLI`,
+            crossFamily: params.crossFamily,
+            singleCliFallback: params.singleCliFallback,
+            biasWarning: params.biasWarning ?? null,
             dimensions: {
               taskCompletion: {
                 score01: 0.92,
@@ -745,34 +758,23 @@ test('worker tracks hooks, fixes firstPass on failure, enforces hard ceilings, o
   assert.equal(codexRun.confidence, 'unverified')
   assert.equal(codexRun.finalScore, 3.0)
 
-  // 8. Save BOTH OpenAI and Gemini keys -> secrets stay encrypted, never in storage, and codex routes to Gemini (Cross-Family)!
-  snap = await worker.request('eval.saveDeepEvalConfig', {
-    provider: 'openai',
-    model: 'gpt-4o-mini',
-    apiKey: 'sk-test-secret-key-123'
-  })
-  snap = await worker.request('eval.saveDeepEvalConfig', {
-    provider: 'gemini',
-    model: 'gemini-3.5-flash-lite',
-    apiKey: 'AIzaSyTestGeminiKey456'
-  })
+  // 8. Save Judge mode (auto) -> zero secrets touched, CLI probe ready, codex routes to claude (Cross-Family)!
+  snap = await worker.request('eval.saveDeepEvalConfig', { judgeMode: 'auto' })
   assert.equal(snap.deepEvalStatus?.ready, true)
-  assert.deepEqual(snap.deepEvalStatus?.configuredProviders?.sort(), ['gemini', 'openai'])
-  assert.equal(JSON.stringify(host.data().storage).includes('sk-test-secret-key-123'), false)
-  assert.equal(JSON.stringify(host.data().storage).includes('AIzaSyTestGeminiKey456'), false)
-  assert.equal(host.data().secrets['deepeval:apiKey:openai'], 'sk-test-secret-key-123')
-  assert.equal(host.data().secrets['deepeval:apiKey:gemini'], 'AIzaSyTestGeminiKey456')
+  assert.equal(snap.deepEvalStatus?.judgeMode, 'auto')
+  assert.deepEqual(snap.deepEvalStatus?.availableClis, ['agy', 'claude', 'codex'])
+  assert.equal(Object.keys(host.data().secrets).length, 0)
 
-  // Run DeepEval on codexRun -> routed to gemini (crossFamily: true), capped at 4.2★ because code run has no build/test pass!
+  // Run CLI Judge on codexRun -> routed to claude (crossFamily: true), capped at 4.2★ because code run has no build/test pass!
   snap = await worker.request('eval.runDeepEval', { runId: codexRun.id })
   const auditedCodex = snap.runs.find((r) => r.id === codexRun.id)!
   assert.equal(auditedCodex.confidence, 'verified')
-  assert.equal(auditedCodex.deepEval?.judgeProvider, 'gemini')
+  assert.equal(auditedCodex.deepEval?.judgeCli, 'claude')
   assert.equal(auditedCodex.deepEval?.crossFamily, true)
   assert.equal(auditedCodex.deepEval?.stars, 4.6)
   assert.equal(auditedCodex.finalScore, 4.2)
-  assert.equal(deepEvalCalls[0]?.provider, 'gemini')
-  assert.equal(deepEvalCalls[0]?.crossFamily, true)
+  assert.equal(cliJudgeCalls[0]?.cli, 'claude')
+  assert.equal(cliJudgeCalls[0]?.crossFamily, true)
 
   // 9. Override taskMode from 'code' -> 'qa' lifts the code build/test ceiling above 4.2★!
   snap = await worker.request('eval.overrideTaskMode', { runId: codexRun.id, taskMode: 'qa' })
@@ -1063,32 +1065,32 @@ test('P3.1: Calibration store extracts divergence cases, injects few-shot exampl
   const smallMetrics = computeJudgeAlignmentMetrics(runs.slice(0, 5), 5)
   assert.equal(smallMetrics.offsetsByTask, undefined)
 
-  // Verify worker injects calibration examples into runDeepEval
+  // Verify worker injects calibration examples into runCliJudge without any API key or secrets
   let capturedExamples: readonly CalibrationCase[] | undefined
   const host = mockHost({
     storage: {
       'eval.runs.v1': runs.slice(0, 2),
       'eval.calibration.v1': cases.slice(0, 3)
-    },
-    secrets: {
-      'deepeval:apiKey:gemini': 'AIzaSyCalTest'
     }
   })
   const worker = await mountWorker(
     {
       default: createWorker({
-        detectDeepEval: async () => ({
-          pythonAvailable: true,
-          pythonVersion: 'Python 3.14.4',
-          deepevalInstalled: true
+        detectCliJudges: async () => ({
+          availableClis: ['agy', 'codex'],
+          cliStatuses: [
+            { cli: 'agy', available: true, version: '1.6.4' },
+            { cli: 'claude', available: false, version: null },
+            { cli: 'codex', available: true, version: '0.180.0' }
+          ]
         }),
-        runDeepEval: async (params) => {
+        runCliJudge: async (params) => {
           capturedExamples = params.calibrationExamples
           return {
             score01: 0.75,
             stars: 4.0,
             reason: 'Calibrated judge result',
-            metric: 'DeepEval 3D GEval',
+            metric: `CLI Judge 3D (${params.cli})`,
             evaluatedAt: 2000
           }
         }
@@ -1774,4 +1776,434 @@ test('Audit Fix 4: fake-system-skill is blocked at extraction, storage normaliza
   assert.deepEqual(syncedSnap.runs[0].skillsUsed, ['aiagent-review'])
 
   await worker.deactivate()
+})
+
+test('CLI Judge routing: Auto Cross-Family, single-CLI graceful fallback (claude / agy / codex), fixed mode, and 0-CLI error', async () => {
+  // 1. Auto Cross-Family priority for all agent families
+  const rAgy = selectCliJudge('antigravity', ['agy', 'claude', 'codex'], 'auto')
+  assert.equal(rAgy.ok && rAgy.cli, 'claude')
+  assert.equal(rAgy.ok && rAgy.crossFamily, true)
+
+  const rAgyNoClaude = selectCliJudge('antigravity', ['agy', 'codex'], 'auto')
+  assert.equal(rAgyNoClaude.ok && rAgyNoClaude.cli, 'codex')
+  assert.equal(rAgyNoClaude.ok && rAgyNoClaude.crossFamily, true)
+
+  const rCodex = selectCliJudge('codex', ['agy', 'claude', 'codex'], 'auto')
+  assert.equal(rCodex.ok && rCodex.cli, 'claude')
+  assert.equal(rCodex.ok && rCodex.crossFamily, true)
+
+  const rCodexNoClaude = selectCliJudge('codex', ['agy', 'codex'], 'auto')
+  assert.equal(rCodexNoClaude.ok && rCodexNoClaude.cli, 'agy')
+  assert.equal(rCodexNoClaude.ok && rCodexNoClaude.crossFamily, true)
+
+  const rClaude = selectCliJudge('claude', ['agy', 'claude', 'codex'], 'auto')
+  assert.equal(rClaude.ok && rClaude.cli, 'codex')
+  assert.equal(rClaude.ok && rClaude.crossFamily, true)
+
+  const rClaudeNoCodex = selectCliJudge('claude', ['agy', 'claude'], 'auto')
+  assert.equal(rClaudeNoCodex.ok && rClaudeNoCodex.cli, 'agy')
+  assert.equal(rClaudeNoCodex.ok && rClaudeNoCodex.crossFamily, true)
+
+  // 2. Single-CLI graceful fallback for ALL 3 single-CLI setups (never blocks!)
+  for (const [soloCli, sameAgent, otherAgent] of [
+    ['claude', 'claude', 'antigravity'],
+    ['agy', 'antigravity', 'codex'],
+    ['codex', 'codex', 'claude']
+  ] as const) {
+    const sameRes = selectCliJudge(sameAgent, [soloCli], 'auto')
+    assert.equal(sameRes.ok, true)
+    if (sameRes.ok) {
+      assert.equal(sameRes.cli, soloCli)
+      assert.equal(sameRes.crossFamily, false)
+      assert.equal(sameRes.singleCliFallback, true)
+      assert.ok(sameRes.biasWarning && sameRes.biasWarning.includes(soloCli))
+    }
+
+    const otherRes = selectCliJudge(otherAgent, [soloCli], 'auto')
+    assert.equal(otherRes.ok, true)
+    if (otherRes.ok) {
+      assert.equal(otherRes.cli, soloCli)
+      assert.equal(otherRes.crossFamily, true)
+      assert.equal(otherRes.singleCliFallback, false)
+      assert.equal(otherRes.biasWarning, null)
+    }
+  }
+
+  // 3. Fixed CLI mode (available same-family vs missing fixed CLI)
+  const fixedSame = selectCliJudge('antigravity', ['agy', 'codex'], 'agy')
+  assert.equal(fixedSame.ok, true)
+  if (fixedSame.ok) {
+    assert.equal(fixedSame.cli, 'agy')
+    assert.equal(fixedSame.crossFamily, false)
+    assert.equal(fixedSame.singleCliFallback, false)
+    assert.ok(fixedSame.biasWarning)
+  }
+
+  const fixedMissing = selectCliJudge('antigravity', ['agy'], 'claude')
+  assert.equal(fixedMissing.ok, false)
+  if (!fixedMissing.ok) {
+    assert.equal(fixedMissing.reason, 'preferred_cli_unavailable')
+    assert.ok(fixedMissing.message.includes('claude'))
+  }
+
+  // 4. Zero CLI error
+  const zeroCli = selectCliJudge('claude', [], 'auto')
+  assert.equal(zeroCli.ok, false)
+  if (!zeroCli.ok) {
+    assert.equal(zeroCli.reason, 'no_cli_available')
+    assert.ok(zeroCli.message.includes('agy, claude, codex'))
+  }
+
+  // 5. Worker end-to-end: single-CLI fallback, 0-CLI error, refreshCliJudges, and legacy storage compatibility
+  const sampleRun: EvaluatedRun = {
+    id: 'run_single_cli',
+    sessionId: null,
+    terminalId: 't1',
+    agent: 'antigravity',
+    workspaceId: null,
+    workspaceName: 'Repo',
+    title: 'Fix null check',
+    taskType: 'bugfix',
+    taskMode: 'code',
+    skillsUsed: [],
+    outcome: 'success',
+    firstPass: true,
+    reworkCount: 0,
+    blockedCount: 0,
+    toolCallCount: 4,
+    loopCount: 0,
+    durationMs: 60_000,
+    totalTokens: 20_000,
+    diffFiles: 1,
+    diffInsertions: 12,
+    diffDeletions: 3,
+    testSignal: 'pass',
+    buildSignal: 'pass',
+    autoScore: 4.5,
+    finalScore: 4.5,
+    confidence: 'verified',
+    userVote: null,
+    reasons: [],
+    startedAt: 1000,
+    finishedAt: 61_000
+  }
+
+  const legacyRun: EvaluatedRun = {
+    ...sampleRun,
+    id: 'run_legacy_openai',
+    title: 'Legacy OpenAI audited run',
+    deepEval: {
+      score01: 0.8,
+      stars: 4.2,
+      reason: 'Legacy OpenAI audit',
+      metric: 'DeepEval 3D GEval',
+      evaluatedAt: 50_000,
+      judgeProvider: 'openai',
+      judgeModel: 'gpt-4o-mini',
+      crossFamily: true
+    }
+  }
+
+  let mockedAvailable: ('agy' | 'claude' | 'codex')[] = ['agy']
+  const host = mockHost({
+    storage: {
+      // Legacy config shape with provider/model/models MUST load cleanly without crashing
+      'eval.deepeval.v1': {
+        provider: 'openai',
+        model: 'gpt-4o-mini',
+        models: { openai: 'gpt-4o-mini', gemini: 'gemini-3.5-flash-lite' }
+      },
+      'eval.runs.v1': [sampleRun, legacyRun]
+    }
+  })
+
+  const worker = await mountWorker(
+    {
+      default: createWorker({
+        detectCliJudges: async () => ({
+          availableClis: [...mockedAvailable],
+          cliStatuses: (['agy', 'claude', 'codex'] as const).map((cli) => ({
+            cli,
+            available: mockedAvailable.includes(cli),
+            version: mockedAvailable.includes(cli) ? '1.0.0' : null
+          }))
+        }),
+        runCliJudge: async (params) => ({
+          score01: 0.85,
+          stars: 4.4,
+          reason: 'Đạt yêu cầu và khớp bằng chứng.',
+          metric: `CLI Judge 3D (${params.cli})`,
+          evaluatedAt: 90_000,
+          judgeCli: params.cli,
+          judgeProvider: params.cli,
+          crossFamily: params.crossFamily,
+          singleCliFallback: params.singleCliFallback,
+          biasWarning: params.biasWarning ?? null
+        })
+      })
+    },
+    { host }
+  )
+
+  // Legacy config gracefully maps to auto, legacy DeepEvalResult preserved, singleCliFallback flagged
+  let snap = await worker.request('eval.getSnapshot')
+  assert.equal(snap.deepEvalStatus?.judgeMode, 'auto')
+  assert.equal(snap.deepEvalStatus?.ready, true)
+  assert.equal(snap.deepEvalStatus?.singleCliFallback, true)
+  assert.equal(
+    snap.runs.find((r) => r.id === 'run_legacy_openai')?.deepEval?.judgeProvider,
+    'openai'
+  )
+
+  // Single-CLI fallback succeeds for antigravity run when ONLY agy is installed
+  snap = await worker.request('eval.runDeepEval', { runId: 'run_single_cli' })
+  const judged = snap.runs.find((r) => r.id === 'run_single_cli')!
+  assert.equal(judged.deepEval?.judgeCli, 'agy')
+  assert.equal(judged.deepEval?.crossFamily, false)
+  assert.equal(judged.deepEval?.singleCliFallback, true)
+  assert.ok(judged.deepEval?.biasWarning && judged.deepEval.biasWarning.includes('agy'))
+
+  // Switch to 0 CLIs -> refreshCliJudges shows ready=false and runDeepEval rejects with clear error
+  mockedAvailable = []
+  snap = await worker.request('eval.refreshCliJudges')
+  assert.equal(snap.deepEvalStatus?.ready, false)
+  assert.deepEqual(snap.deepEvalStatus?.availableClis, [])
+
+  let zeroCliErr = ''
+  try {
+    await worker.request('eval.runDeepEval', { runId: 'run_single_cli' })
+  } catch (err) {
+    zeroCliErr = err instanceof Error ? err.message : String(err)
+  }
+  assert.ok(zeroCliErr.includes('Không tìm thấy CLI Judge nào'))
+
+  await worker.deactivate()
+
+  // Auto mode runtime failover: if primary cross-family CLI (`claude`) fails (e.g. unauthenticated/404), seamlessly fails over to `codex`!
+  const attemptedClis: string[] = []
+  const failoverHost = mockHost({
+    storage: { 'eval.runs.v1': [sampleRun] }
+  })
+  const failoverWorker = await mountWorker(
+    {
+      default: createWorker({
+        detectCliJudges: async () => ({
+          availableClis: ['agy', 'claude', 'codex'],
+          cliStatuses: [
+            { cli: 'agy', available: true, version: '1.6.4' },
+            { cli: 'claude', available: true, version: '2.1.358' },
+            { cli: 'codex', available: true, version: '0.180.0' }
+          ]
+        }),
+        runCliJudge: async (params) => {
+          attemptedClis.push(params.cli)
+          if (params.cli === 'claude') {
+            throw new Error('Claude CLI lỗi: model unavailable (404)')
+          }
+          return {
+            score01: 0.9,
+            stars: 4.6,
+            reason: 'Chấm thành công sau khi failover sang codex.',
+            metric: `CLI Judge 3D (${params.cli})`,
+            evaluatedAt: 95_000,
+            judgeCli: params.cli,
+            judgeProvider: params.cli,
+            crossFamily: params.crossFamily,
+            singleCliFallback: params.singleCliFallback,
+            biasWarning: params.biasWarning ?? null
+          }
+        }
+      })
+    },
+    { host: failoverHost }
+  )
+  const failoverSnap = await failoverWorker.request('eval.runDeepEval', { runId: 'run_single_cli' })
+  assert.deepEqual(attemptedClis, ['claude', 'codex'])
+  const failoverRun = failoverSnap.runs.find((r) => r.id === 'run_single_cli')!
+  assert.equal(failoverRun.deepEval?.judgeCli, 'codex')
+  assert.equal(failoverRun.deepEval?.crossFamily, true)
+  assert.equal(failoverRun.deepEval?.biasWarning, null)
+  await failoverWorker.deactivate()
+})
+
+test('CLI Judge parser & prompt/schema builder parse agy, claude, and codex JSON envelopes in code and qa modes', () => {
+  // 1. Prompt & schema builder checks
+  const codeSchema = buildCliJudgeJsonSchema('code') as { required: string[] }
+  const qaSchema = buildCliJudgeJsonSchema('qa') as { required: string[] }
+  assert.deepEqual(codeSchema.required, ['taskCompletion', 'groundedClaims', 'diffHygiene'])
+  assert.deepEqual(qaSchema.required, ['taskCompletion', 'groundedClaims'])
+
+  const prompt = buildCliJudgePrompt(
+    {
+      fullPrompt: 'Fix null check',
+      taskTitle: 'Fix null check',
+      taskType: 'bugfix',
+      taskMode: 'code',
+      agent: 'codex',
+      diffSummary: '+5/-1 (1 files)',
+      diffPatch: 'diff --git a/src/a.ts b/src/a.ts\n+if (!x) return',
+      changedFiles: ['src/a.ts'],
+      antiTamperFlags: [],
+      buildSignal: 'pass',
+      testSignal: 'pass',
+      commandLogs: '2 test file(s) passed',
+      finalOutput: 'Done',
+      traceExcerpt: 'Done'
+    },
+    [
+      {
+        id: 'cal_1',
+        runId: 'r_old',
+        taskType: 'bugfix',
+        taskMode: 'code',
+        agent: 'codex',
+        title: 'Old bug',
+        judgeStars: 4.5,
+        userVote: 'down',
+        tags: ['ungrounded_claim'],
+        summary: 'Judge chấm cao hơn thực tế',
+        createdAt: 100
+      }
+    ]
+  )
+  assert.ok(prompt.includes('KHÔNG gọi bất kỳ tool nào'))
+  assert.ok(prompt.includes('GIT DIFF PATCH'))
+  assert.ok(prompt.includes('CALIBRATION FEW-SHOT'))
+
+  // 2. AGY structured_output with leading warning line (code mode: 0.45*0.9 + 0.35*0.8 + 0.20*0.7 = 0.825 -> 4.3★)
+  const agyStdout = [
+    'warning: some non-json diagnostic line',
+    JSON.stringify({
+      conversation_id: 'conv_1',
+      status: 'SUCCESS',
+      structured_output: {
+        taskCompletion: {
+          score01: 0.9,
+          reason: 'Hoàn thành đầy đủ yêu cầu',
+          evidences: ['Đã thêm null check trong src/a.ts'],
+          redFlags: []
+        },
+        groundedClaims: {
+          score01: 0.8,
+          reason: 'Khớp log build và test',
+          evidences: ['2 test file(s) passed'],
+          redFlags: ['không có']
+        },
+        diffHygiene: {
+          score01: 0.7,
+          reason: 'Diff gọn gàng',
+          evidences: ['Chỉ chạm 1 file'],
+          redFlags: []
+        }
+      }
+    })
+  ].join('\n')
+  const agyParsed = parseCliJudgeOutput('agy', agyStdout, '', 'code')
+  assert.equal(agyParsed.score01, 0.825)
+  assert.equal(agyParsed.stars, 4.3)
+  assert.equal(agyParsed.dimensions.groundedClaims.redFlags.length, 0)
+  assert.ok(agyParsed.dimensions.diffHygiene !== null)
+
+  // AGY error envelope throws cleanly
+  assert.throws(
+    () =>
+      parseCliJudgeOutput(
+        'agy',
+        JSON.stringify({ status: 'ERROR', error: 'quota exceeded' }),
+        '',
+        'code'
+      ),
+    /quota exceeded/
+  )
+
+  // 3. CLAUDE JSON envelope with markdown-fenced JSON in `result` (qa mode: 0.6*0.85 + 0.4*0.9 = 0.87 -> 4.5★)
+  const claudeStdout = [
+    '[claude-code:info] ready',
+    JSON.stringify({
+      type: 'result',
+      is_error: false,
+      modelUsage: { 'claude-sonnet-4-5': { inputTokens: 100 } },
+      result:
+        '```json\n' +
+        JSON.stringify({
+          taskCompletion: {
+            score01: 0.85,
+            reason: 'Giải thích đúng trọng tâm',
+            evidences: ['Chỉ rõ nguyên nhân race condition'],
+            redFlags: []
+          },
+          groundedClaims: {
+            score01: 0.9,
+            reason: 'Trích dẫn đúng dòng code',
+            evidences: ['Khớp src/worker.ts'],
+            redFlags: []
+          }
+        }) +
+        '\n```'
+    })
+  ].join('\n')
+  const claudeParsed = parseCliJudgeOutput('claude', claudeStdout, '', 'qa')
+  assert.equal(claudeParsed.score01, 0.87)
+  assert.equal(claudeParsed.stars, 4.5)
+  assert.equal(claudeParsed.dimensions.diffHygiene, null)
+  assert.equal(claudeParsed.model, 'claude-sonnet-4-5')
+
+  // CLAUDE is_error envelope throws cleanly
+  assert.throws(
+    () =>
+      parseCliJudgeOutput(
+        'claude',
+        JSON.stringify({ type: 'result', is_error: true, result: 'Invalid model selected' }),
+        '',
+        'code'
+      ),
+    /Invalid model selected/
+  )
+
+  // 4. CODEX `-o` output file & JSONL fallback
+  const codexFileJson = JSON.stringify({
+    taskCompletion: {
+      score01: 1.0,
+      reason: 'Đầy đủ 100%',
+      evidences: ['Đã sửa bug'],
+      redFlags: []
+    },
+    groundedClaims: {
+      score01: 0.5,
+      reason: 'Thiếu log test',
+      evidences: [],
+      redFlags: ['Tuyên bố test pass nhưng không có log']
+    },
+    diffHygiene: {
+      score01: 0.8,
+      reason: 'Diff sạch',
+      evidences: [],
+      redFlags: []
+    }
+  })
+  const codexFromFile = parseCliJudgeOutput('codex', '', '', 'code', codexFileJson)
+  assert.equal(codexFromFile.score01, 0.785)
+  assert.equal(codexFromFile.stars, 4.1)
+  assert.deepEqual(codexFromFile.dimensions.groundedClaims.redFlags, [
+    'Tuyên bố test pass nhưng không có log'
+  ])
+
+  const codexJsonlStdout = [
+    JSON.stringify({ type: 'thread.started', thread_id: 'th_1' }),
+    JSON.stringify({
+      type: 'item.completed',
+      item: {
+        id: 'item_0',
+        type: 'agent_message',
+        text: JSON.stringify({
+          taskCompletion: { score01: 0.75, reason: 'Ổn', evidences: ['OK'], redFlags: [] },
+          groundedClaims: { score01: 0.75, reason: 'Khớp', evidences: ['OK'], redFlags: [] }
+        })
+      }
+    })
+  ].join('\n')
+  const codexFromJsonl = parseCliJudgeOutput('codex', codexJsonlStdout, '', 'qa')
+  assert.equal(codexFromJsonl.score01, 0.75)
+  assert.equal(codexFromJsonl.stars, 4.0)
+  assert.equal(codexFromJsonl.dimensions.diffHygiene, null)
 })

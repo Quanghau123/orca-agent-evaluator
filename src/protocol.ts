@@ -20,7 +20,13 @@ export type UserVote = 'up' | 'down' | null
 
 export type ConfidenceLevel = 'verified' | 'partial' | 'unverified'
 
-export type DeepEvalProvider = 'openai' | 'gemini' | 'anthropic'
+export type CliJudgeId = 'agy' | 'claude' | 'codex'
+
+export type JudgeSelectionMode = 'auto' | CliJudgeId
+
+export type LegacyDeepEvalProvider = 'openai' | 'gemini' | 'anthropic'
+
+export type DeepEvalProvider = CliJudgeId | LegacyDeepEvalProvider
 
 export type ModelFamily = 'openai' | 'google' | 'anthropic' | 'unknown'
 
@@ -111,28 +117,26 @@ export type DeepEvalResult = {
   metric: string
   evaluatedAt: number
   dimensions?: DeepEvalDimensions
+  judgeCli?: CliJudgeId
   judgeProvider?: DeepEvalProvider
   judgeModel?: string
   crossFamily?: boolean
+  singleCliFallback?: boolean
   biasWarning?: string | null
 }
 
-export type ProviderKeyStatus = {
-  provider: DeepEvalProvider
-  model: string
-  hasApiKey: boolean
+export type CliJudgeStatus = {
+  cli: CliJudgeId
+  available: boolean
+  version: string | null
 }
 
 export type DeepEvalConfigStatus = {
-  pythonAvailable: boolean
-  pythonVersion: string | null
-  deepevalInstalled: boolean
-  provider: DeepEvalProvider
-  model: string
-  hasApiKey: boolean
-  configuredProviders?: DeepEvalProvider[]
-  providerStatuses?: ProviderKeyStatus[]
+  judgeMode: JudgeSelectionMode
+  availableClis: CliJudgeId[]
+  cliStatuses: CliJudgeStatus[]
   ready: boolean
+  singleCliFallback: boolean
 }
 
 export type ScoreBreakdown = {
@@ -306,16 +310,19 @@ export const ALL_TASK_TYPES: readonly TaskType[] = [
   'ops'
 ]
 
-export const ALL_DEEPEVAL_PROVIDERS: readonly DeepEvalProvider[] = [
-  'openai',
-  'gemini',
-  'anthropic'
-]
+export const ALL_CLI_JUDGES: readonly CliJudgeId[] = ['agy', 'claude', 'codex']
 
-export const DEFAULT_DEEPEVAL_MODELS: Record<DeepEvalProvider, string> = {
-  openai: 'gpt-4o-mini',
-  gemini: 'gemini-3.5-flash-lite',
-  anthropic: 'claude-3-5-haiku-latest'
+export const CLI_JUDGE_LABELS: Record<CliJudgeId, string> = {
+  agy: 'Antigravity CLI (agy)',
+  claude: 'Claude CLI (claude)',
+  codex: 'Codex CLI (codex)'
+}
+
+export const JUDGE_MODE_LABELS: Record<JudgeSelectionMode, string> = {
+  auto: 'Tự động — Cross-Family (Khuyên dùng)',
+  agy: 'Cố định: Antigravity CLI (agy)',
+  claude: 'Cố định: Claude CLI (claude)',
+  codex: 'Cố định: Codex CLI (codex)'
 }
 
 declare module 'orca' {
@@ -334,9 +341,10 @@ declare module 'orca' {
     'eval.overrideTaskType': { input: { runId: string; taskType: TaskType }; output: EvalSnapshot }
     'eval.overrideTaskMode': { input: { runId: string; taskMode: TaskMode }; output: EvalSnapshot }
     'eval.saveDeepEvalConfig': {
-      input: { provider: DeepEvalProvider; model?: string; apiKey?: string }
+      input: { judgeMode: JudgeSelectionMode }
       output: EvalSnapshot
     }
+    'eval.refreshCliJudges': { output: EvalSnapshot }
     'eval.runDeepEval': { input: { runId: string }; output: EvalSnapshot }
     'eval.deleteRun': { input: { runId: string }; output: EvalSnapshot }
     'eval.clearAll': { output: EvalSnapshot }

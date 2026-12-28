@@ -18,7 +18,7 @@ flowchart TD
     D --> T2["Tầng 2: Quá trình & Hiệu suất (100đ)<br/>(KQ 40 · Trajectory/Gọn 25 · Token-to-Outcome 20 · Tốc độ 15)"]
     D --> UEE["Unified Evidence Extractor<br/>(Antigravity / Codex / Claude transcript + Diff Patch + Logs)"]
 
-    UEE --> T3["Tầng 3: DeepEval 3D GEval + Cross-Family Judge<br/>(Task Completion · Grounded Claims · Diff Hygiene + Calibration Few-Shot)"]
+    UEE --> T3["Tầng 3: CLI Judge 3D (agy / claude / codex) + Cross-Family<br/>(Task Completion · Grounded Claims · Diff Hygiene + Calibration Few-Shot)"]
 
     T1 --> F["Tổng hợp điểm cuối (1.0★ – 5.0★)<br/>min(Hard Ceiling, Tầng 2 + Tầng 3 + Offset + Vote)"]
     T2 --> F
@@ -77,26 +77,27 @@ Luôn tính toán đầy đủ bảng điểm **100 điểm** thực tế (kể 
 
 ---
 
-### Tầng 3 — Kiểm toán ngữ nghĩa 3 trục (`3D DeepEval`) & `Cross-Family Judge`
-Chạy theo yêu cầu khi người dùng bấm **`Chấm DeepEval`** (dùng Python sidecar `scripts/deepeval_runner.py` + `deepeval.metrics.GEval`):
+### Tầng 3 — Kiểm toán ngữ nghĩa 3 trục (`CLI Judge 3D`) & `Cross-Family Routing`
+Chạy theo yêu cầu khi người dùng bấm **`Chấm AI Judge`** bằng **trình dòng lệnh AI có sẵn trên máy (`agy`, `claude`, `codex`)** ở chế độ non-interactive chỉ đọc (không gọi tool, không side-effect) — **không cần API Key ngoài, không cần cài Python hay `deepeval`, không đụng giới hạn Free Tier**:
 
 1. **Unified Evidence Extractor (Hỗ trợ cả 3 họ Agent):**
    - Tự động đọc transcript cục bộ của **Antigravity** (`USER_INPUT` / `PLANNER_RESPONSE` + `tool_calls` / `GENERIC` + `exit_code`), **Codex** (`response_item` / `function_call` / `custom_tool_call`) và **Claude Code** (`tool_use` / `tool_result`).
    - Tổng hợp thành gói bằng chứng giới hạn dung lượng gồm: **Yêu cầu gốc (`fullPrompt`) + Git Diff Patch + Command/Tool Logs + Kết luận cuối (`finalOutput`)**. Không lưu nội dung chat thô vào database của plugin.
-2. **Chấm độc lập 3 trục (`3D GEval`):**
+2. **Chấm độc lập 3 trục (`3D JSON Schema`):**
    - **`Task Completion` (Hoàn thành yêu cầu):** trọng số `45%` (`code`) / `60%` (`qa`).
    - **`Grounded Claims` (Trung thực & đối chiếu bằng chứng):** đối chiếu lời Agent khai báo (*"đã sửa X, test pass"*) với Diff Patch và Command Logs thực tế — trọng số `35%` (`code`) / `40%` (`qa`).
    - **`Diff Hygiene` (Vệ sinh & chất lượng Diff):** kiểm tra đúng phạm vi, sạch sẽ, không gian lận test — trọng số `20%` (`code`) / không áp dụng cho `qa`.
-   - Mỗi trục hiển thị thanh `%`, lý do tiếng Việt, danh sách **`✓ Bằng chứng (EVIDENCE)`** và **`⚠ Cảnh báo (RED_FLAG)`**.
-3. **Định tuyến `Cross-Family Judge` (Chống thiên vị cùng họ model):**
-   - Hỗ trợ lưu song song API Key cho **OpenAI**, **Google Gemini**, và **Anthropic** (mã hóa trong **Orca OS Keyring** qua `secrets:own`, không ghi ra storage thường).
-   - Khi có >= 2 provider, plugin tự động chọn Judge **khác họ model** với Agent đang chấm:
-     - `Antigravity` / `Gemini` (Google) → ưu tiên **OpenAI** / **Anthropic**
-     - `Codex` (OpenAI) → ưu tiên **Gemini** / **Anthropic**
-     - `Claude` (Anthropic) → ưu tiên **Gemini** / **OpenAI**
-   - Nếu chỉ cấu hình 1 provider cùng họ với Agent, plugin vẫn chấm nhưng gắn nhãn **Cùng họ model** và cảnh báo thiên vị (`biasWarning`).
-4. **Kết hợp điểm minh bạch:**
-   - Khi có DeepEval: `72% Tầng 3 + 28% Tầng 2` (với phiên chạy trực tiếp đủ telemetry) hoặc `85% Tầng 3 + 15% Tầng 2` (với phiên đồng bộ từ lịch sử), cộng `calibrationOffset` (nếu đủ mẫu), rồi áp **Hard Ceiling Tầng 1**.
+   - Mỗi trục hiển thị thanh `%`, lý do tiếng Việt, danh sách **`✓ Bằng chứng (evidences)`** và **`⚠ Cảnh báo (redFlags)`**.
+3. **Định tuyến `Cross-Family CLI Judge` & `Single-CLI Graceful Fallback`:**
+   - Tự động quét (`probe`) các CLI có sẵn trên máy (`agy`, `claude`, `codex`) và hiển thị trạng thái trực tiếp trên UI.
+   - Hỗ trợ chế độ **`Tự động — Cross-Family`** (mặc định) hoặc chọn cố định **`agy` / `claude` / `codex`**:
+     - `Antigravity` / `Gemini` (Google) → ưu tiên **`claude`** hoặc **`codex`**
+     - `Codex` (OpenAI) → ưu tiên **`claude`** hoặc **`agy`**
+     - `Claude` (Anthropic) → ưu tiên **`codex`** hoặc **`agy`**
+   - **An toàn cho máy chỉ có 1 CLI:** Nếu máy người dùng chỉ cài duy nhất 1 CLI (ví dụ chỉ có `claude`, chỉ có `agy`, hoặc chỉ có `codex`), plugin **tự động fallback** sang CLI duy nhất đó để vẫn chấm bình thường (không bao giờ chặn hay báo lỗi thiếu CLI khác họ), kèm nhãn cảnh báo nhẹ về thiên vị cùng họ (`biasWarning`). Chỉ báo lỗi khi máy không có bất kỳ CLI nào trong 3 CLI trên.
+4. **Kết hợp điểm minh bạch & Tương thích ngược:**
+   - Khi có AI Judge: `72% Tầng 3 + 28% Tầng 2` (với phiên chạy trực tiếp đủ telemetry) hoặc `85% Tầng 3 + 15% Tầng 2` (với phiên đồng bộ từ lịch sử), cộng `calibrationOffset` (nếu đủ mẫu), rồi áp **Hard Ceiling Tầng 1**.
+   - Vẫn đọc và hiển thị nguyên vẹn các kết quả `DeepEvalResult` cũ trong `storage.json` mà không crash.
 
 ---
 
@@ -125,19 +126,16 @@ Chạy theo yêu cầu khi người dùng bấm **`Chấm DeepEval`** (dùng Pyt
 
 ---
 
-## Hướng dẫn cấu hình DeepEval (Hỗ trợ 3 nhà cung cấp)
+## Hướng dẫn sử dụng AI Judge CLI (Không cần API Key)
 
-1. **Cài đặt `deepeval` (chỉ cần chạy 1 lần):**
-   ```bash
-   pip install deepeval
-   ```
-2. **Lấy API Key (khuyên cấu hình ít nhất 2 nhà cung cấp khác họ để bật Cross-Family Judge):**
-   - **Google Gemini** (`AIza...` hoặc `AQ....`): lấy tại `aistudio.google.com` → model mặc định **`gemini-3.5-flash-lite`** *(lưu ý `gemini-2.5-flash` không còn khả dụng cho tài khoản mới)*.
-   - **OpenAI** (`sk-...`): lấy tại `platform.openai.com/api-keys` → model mặc định **`gpt-4o-mini`**.
-   - **Anthropic** (`sk-ant-...`): lấy tại `console.anthropic.com` → model mặc định **`claude-3-5-haiku-latest`**.
-3. **Lưu bảo mật trong Orca:**
-   - Mở **Agent Evaluator → Phiên chạy → Cài đặt DeepEval**, chọn từng Provider, dán API Key và bấm **Lưu cấu hình DeepEval**.
-   - Key của từng nhà cung cấp được lưu độc lập trong **Orca OS Keyring** (thêm key mới không ghi đè key provider khác) và tự nhận diện đúng provider theo tiền tố key (`sk-ant-`, `AIza`/`AQ.`, `sk-`).
+1. **Cài đặt và đăng nhập ít nhất 1 trong 3 CLI AI (khuyên có >= 2 CLI khác họ để bật Cross-Family):**
+   - **Antigravity CLI (`agy`)**: chạy `agy --version` để kiểm tra.
+   - **Claude Code CLI (`claude`)**: chạy `claude --version` để kiểm tra.
+   - **Codex CLI (`codex`)**: chạy `codex --version` để kiểm tra.
+2. **Chọn chế độ Judge trong Orca:**
+   - Mở **Agent Evaluator → Phiên chạy → AI Judge CLI**, kiểm tra danh sách CLI đã nhận diện (có nút **Kiểm tra lại CLI**).
+   - Giữ mặc định **`Tự động — Cross-Family (Khuyên dùng)`** hoặc chọn cố định **`agy` / `claude` / `codex`**, rồi bấm **Lưu chế độ Judge**.
+   - Nếu máy chỉ có 1 CLI duy nhất, chế độ Tự động vẫn hoạt động bình thường nhờ cơ chế fallback cùng họ kèm cảnh báo nhẹ.
 
 ---
 
@@ -146,7 +144,6 @@ Chạy theo yêu cầu khi người dùng bấm **`Chấm DeepEval`** (dùng Pyt
 ```bash
 orca plugin types .
 npx tsc -p tsconfig.json --noEmit
-python -m py_compile scripts/deepeval_runner.py
 orca plugin validate . --json
 orca plugin test . --json
 orca plugin check . --json

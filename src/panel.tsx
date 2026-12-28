@@ -4,12 +4,10 @@ import {
   Box,
   Button,
   Callout,
-  Code,
   Collapsible,
   EmptyState,
   Grid,
   Heading,
-  Input,
   KeyValue,
   plugin,
   Progress,
@@ -28,21 +26,25 @@ import {
   type PanelSetup
 } from 'orca'
 import {
+  ALL_CLI_JUDGES,
   ALL_FEEDBACK_TAGS,
   ALL_TASK_TYPES,
-  DEFAULT_DEEPEVAL_MODELS,
+  CLI_JUDGE_LABELS,
   FEEDBACK_TAG_LABELS,
+  JUDGE_MODE_LABELS,
   TASK_MODE_LABELS,
   TASK_TYPE_LABELS,
   type BuildSignal,
   type DeepEvalConfigStatus,
   type DeepEvalDimensionScore,
   type DeepEvalProvider,
+  type DeepEvalResult,
   type EvalOutcome,
   type EvalSnapshot,
   type EvaluatedRun,
   type FeedbackReasonTag,
   type JudgeAlignmentMetrics,
+  type JudgeSelectionMode,
   type TaskMode,
   type TaskType,
   type TestSignal,
@@ -60,14 +62,21 @@ const taskFilterAtom = atom<string>('all')
 const projectFilterAtom = atom<string>('all')
 const selectedAgentAtom = atom<string | null>(null)
 const selectedSkillAtom = atom<string | null>(null)
-const deepEvalProviderAtom = atom<DeepEvalProvider | null>(null)
-const deepEvalModelAtom = atom<string>('')
-const deepEvalKeyAtom = atom<string>('')
+const judgeModeAtom = atom<JudgeSelectionMode | null>(null)
 
 const PROVIDER_LABELS: Record<DeepEvalProvider, string> = {
-  openai: 'OpenAI',
-  gemini: 'Google Gemini',
-  anthropic: 'Anthropic'
+  agy: 'Antigravity CLI (agy)',
+  claude: 'Claude CLI (claude)',
+  codex: 'Codex CLI (codex)',
+  openai: 'OpenAI (Legacy)',
+  gemini: 'Google Gemini (Legacy)',
+  anthropic: 'Anthropic (Legacy)'
+}
+
+function formatJudgeShortLabel(de: DeepEvalResult): string {
+  const key = de.judgeCli ?? de.judgeProvider
+  if (key && key in PROVIDER_LABELS) return PROVIDER_LABELS[key]
+  return de.metric
 }
 
 function formatDuration(ms: number): string {
@@ -110,7 +119,7 @@ function confidenceBadge(run: EvaluatedRun): {
   const level = run.confidence ?? 'unverified'
   if (level === 'verified') {
     return {
-      label: run.deepEval ? 'Đã chấm DeepEval' : 'Đã kiểm chứng (Build/Test)',
+      label: run.deepEval ? 'Đã chấm AI Judge' : 'Đã kiểm chứng (Build/Test)',
       tone: 'success'
     }
   }
@@ -242,15 +251,26 @@ function renderScoreDetails(run: EvaluatedRun) {
   ) : null
 
   if (run.deepEval) {
-    const judgeInfo = run.deepEval.judgeProvider
-      ? `${PROVIDER_LABELS[run.deepEval.judgeProvider]} (${run.deepEval.judgeModel ?? DEFAULT_DEEPEVAL_MODELS[run.deepEval.judgeProvider]})${run.deepEval.crossFamily === false ? ' · Cùng họ model' : ' · Khác họ (Cross-Family)'}`
-      : run.deepEval.metric
+    const judgeKey = run.deepEval.judgeCli ?? run.deepEval.judgeProvider
+    const judgeBase = judgeKey ? PROVIDER_LABELS[judgeKey] : run.deepEval.metric
+    const modelSuffix =
+      run.deepEval.judgeModel && run.deepEval.judgeModel !== `${judgeKey} CLI`
+        ? ` (${run.deepEval.judgeModel})`
+        : ''
+    const familySuffix = judgeKey
+      ? run.deepEval.crossFamily === false
+        ? run.deepEval.singleCliFallback
+          ? ' · Fallback 1 CLI (cùng họ)'
+          : ' · Cùng họ model'
+        : ' · Khác họ (Cross-Family)'
+      : ''
+    const judgeInfo = `${judgeBase}${modelSuffix}${familySuffix}`
     const b = run.breakdown
 
     const items: KeyValueItem[] = [
       { label: 'Chế độ tác vụ', value: TASK_MODE_LABELS[mode] },
       {
-        label: 'Tầng 3 — DeepEval',
+        label: 'Tầng 3 — AI Judge',
         value: `${run.deepEval.stars.toFixed(1)}★ (${run.deepEval.metric})`
       },
       { label: 'Judge sử dụng', value: judgeInfo },
@@ -307,7 +327,7 @@ function renderScoreDetails(run: EvaluatedRun) {
         {run.deepEval.dimensions && (
           <Stack gap="xs">
             <Text size="xs" weight="semibold">
-              3 chỉ số DeepEval độc lập
+              3 chỉ số AI Judge độc lập
             </Text>
             {renderDimensionCard(
               'Task Completion (Hoàn thành yêu cầu)',
@@ -341,8 +361,8 @@ function renderScoreDetails(run: EvaluatedRun) {
         label: 'Lý do giữ mức tạm',
         value:
           mode === 'qa'
-            ? 'Phiên Q&A chưa chấm DeepEval (giữ 3.0★)'
-            : 'Chưa có log build/test, code sửa và chưa chấm DeepEval'
+            ? 'Phiên Q&A chưa chấm AI Judge (giữ 3.0★)'
+            : 'Chưa có log build/test, code sửa và chưa chấm AI Judge'
       },
       {
         label: 'Trạng thái / Build / Test',
@@ -357,7 +377,7 @@ function renderScoreDetails(run: EvaluatedRun) {
         {tamperBlock}
         {ceilingBlock}
         <Text size="xs" muted>
-          Giữ mức trung tính 3.0★ để không làm lệch bảng xếp hạng. Bấm &quot;Chấm DeepEval&quot;
+          Giữ mức trung tính 3.0★ để không làm lệch bảng xếp hạng. Bấm &quot;Chấm AI Judge&quot;
           hoặc &quot;Tốt / Chưa ổn&quot; ở trên để chấm chính thức.
         </Text>
         <KeyValue label="Chi tiết lý do chấm điểm" items={items} />
@@ -485,8 +505,8 @@ function renderMatrixTab(snap: EvalSnapshot) {
       {snap.totalRuns > 0 && snap.verifiedRuns === 0 && (
         <Callout tone="warning" title="Dữ liệu hiện tại chưa được kiểm chứng">
           <Text size="xs">
-            Các phiên lịch sử chưa có kết quả chạy test hoặc chấm DeepEval nên điểm đang giữ ở mức
-            tạm 3.0★. Hãy chuyển sang tab Phiên chạy và bấm &quot;Chấm DeepEval&quot; hoặc &quot;Tốt
+            Các phiên lịch sử chưa có kết quả chạy test hoặc chấm AI Judge nên điểm đang giữ ở mức
+            tạm 3.0★. Hãy chuyển sang tab Phiên chạy và bấm &quot;Chấm AI Judge&quot; hoặc &quot;Tốt
             / Chưa ổn&quot; để có bảng xếp hạng chính xác.
           </Text>
         </Callout>
@@ -613,41 +633,81 @@ function renderDeepEvalSettings(
   alignment: JudgeAlignmentMetrics | undefined,
   busy: boolean
 ) {
-  const provider = read(deepEvalProviderAtom) ?? status?.provider ?? 'openai'
-  const savedProviderModel = status?.providerStatuses?.find((s) => s.provider === provider)?.model
-  const model =
-    read(deepEvalModelAtom) ||
-    savedProviderModel ||
-    (provider === status?.provider ? status?.model : undefined) ||
-    DEFAULT_DEEPEVAL_MODELS[provider]
-  const keyDraft = read(deepEvalKeyAtom)
-  const configured = status?.configuredProviders ?? (status?.hasApiKey && status.provider ? [status.provider] : [])
+  const judgeMode: JudgeSelectionMode = read(judgeModeAtom) ?? status?.judgeMode ?? 'auto'
+  const availableClis = status?.availableClis ?? []
+  const cliStatuses = status?.cliStatuses ?? []
   const activeOffsets = alignment?.offsetsByTask ? Object.entries(alignment.offsetsByTask) : []
 
   const title = status?.ready
-    ? `DeepEval: Sẵn sàng (${configured.length > 1 ? `${configured.length} providers · Cross-Family` : `${status.provider} · ${status.model}`})`
-    : 'Cài đặt DeepEval (Chấm điểm 3 trục & Cross-Family Judge)'
+    ? availableClis.length >= 2
+      ? `AI Judge CLI: Sẵn sàng (${availableClis.join(', ')} · ${status.judgeMode === 'auto' ? 'Auto Cross-Family' : `Cố định ${status.judgeMode}`})`
+      : `AI Judge CLI: Sẵn sàng (${availableClis[0]} · Fallback 1 CLI)`
+    : 'AI Judge CLI: Chưa tìm thấy CLI nào (agy / claude / codex)'
+
+  const modeOptions = [
+    { value: 'auto', label: JUDGE_MODE_LABELS.auto },
+    ...ALL_CLI_JUDGES.map((cli) => {
+      const avail = availableClis.includes(cli)
+      return {
+        value: cli,
+        label: avail ? JUDGE_MODE_LABELS[cli] : `${JUDGE_MODE_LABELS[cli]} (Chưa cài)`
+      }
+    })
+  ]
 
   return (
     <Collapsible title={title} defaultOpen={!status?.ready}>
       <Stack gap="sm">
+        <Text size="xs" muted>
+          Chấm điểm 3 trục trực tiếp bằng CLI AI có sẵn trên máy (agy, claude, codex) ở chế độ chỉ
+          đọc không side-effect — không cần API Key ngoài và không cần cài Python.
+        </Text>
+
+        {cliStatuses.length > 0 && (
+          <Row gap="xs" wrap>
+            {cliStatuses.map((cs) => (
+              <Badge key={cs.cli} tone={cs.available ? 'success' : 'neutral'}>
+                {cs.available
+                  ? `${cs.cli}: Sẵn sàng${cs.version ? ` (${cs.version})` : ''}`
+                  : `${cs.cli}: Chưa cài`}
+              </Badge>
+            ))}
+          </Row>
+        )}
+
+        {!status?.ready && (
+          <Callout tone="danger" title="Chưa tìm thấy CLI Judge nào trên máy">
+            <Text size="xs">
+              Cần cài đặt và đăng nhập ít nhất 1 trong 3 công cụ dòng lệnh: agy (Antigravity CLI),
+              claude (Claude Code CLI) hoặc codex (Codex CLI), sau đó bấm &quot;Kiểm tra lại
+              CLI&quot;.
+            </Text>
+          </Callout>
+        )}
+
+        {status?.singleCliFallback && availableClis.length === 1 && (
+          <Callout tone="warning" title={`Chế độ 1 CLI duy nhất (${CLI_JUDGE_LABELS[availableClis[0]]})`}>
+            <Text size="xs">
+              Máy hiện chỉ có 1 CLI khả dụng. Ở chế độ Tự động, plugin vẫn chấm bình thường (tự
+              động fallback cùng họ khi chấm phiên cùng họ và gắn cảnh báo nhẹ về thiên vị). Cài
+              thêm 1 CLI khác họ nếu muốn Cross-Family đầy đủ.
+            </Text>
+          </Callout>
+        )}
+
         <KeyValue
-          label="Trạng thái môi trường & Hiệu chuẩn Judge"
+          label="Trạng thái CLI Judge & Hiệu chuẩn"
           items={[
             {
-              label: 'Python',
-              value: status?.pythonAvailable ? status.pythonVersion ?? 'Đã cài' : 'Chưa tìm thấy'
-            },
-            {
-              label: 'Thư viện deepeval',
-              value: status?.deepevalInstalled ? 'Đã cài đặt' : 'Chưa cài (pip install deepeval)'
-            },
-            {
-              label: 'API Keys (OS Keyring)',
+              label: 'CLI khả dụng',
               value:
-                configured.length > 0
-                  ? `${configured.map((p) => PROVIDER_LABELS[p]).join(', ')}${configured.length >= 2 ? ' (Cross-Family tự động)' : ' (nên thêm 1 provider khác họ)'}`
-                  : 'Chưa nhập'
+                availableClis.length > 0
+                  ? `${availableClis.join(', ')}${availableClis.length >= 2 ? ' (Cross-Family tự động)' : ' (1 CLI · tự động fallback khi cần)'}`
+                  : 'Không có (0/3)'
+            },
+            {
+              label: 'Chế độ chọn Judge',
+              value: JUDGE_MODE_LABELS[status?.judgeMode ?? 'auto']
             },
             {
               label: 'Độ khớp Judge–User',
@@ -672,123 +732,38 @@ function renderDeepEvalSettings(
           ]}
         />
 
-        {status?.providerStatuses && status.providerStatuses.length > 0 && (
-          <Row gap="xs" wrap>
-            {status.providerStatuses.map((ps) => (
-              <Badge key={ps.provider} tone={ps.hasApiKey ? 'success' : 'neutral'}>
-                {PROVIDER_LABELS[ps.provider]}: {ps.hasApiKey ? 'Đã lưu key' : 'Chưa có'}
-              </Badge>
-            ))}
-          </Row>
-        )}
-
-        {!status?.deepevalInstalled && (
-          <Stack gap="xs">
-            <Text size="xs" muted>
-              Bước 1: Mở Terminal và chạy lệnh sau để cài đặt DeepEval (chỉ cần làm 1 lần):
-            </Text>
-            <Code block>pip install deepeval</Code>
-          </Stack>
-        )}
-
-        <Text size="xs" muted>
-          Bước 2: Lưu API Key cho 1 hoặc nhiều nhà cung cấp (lưu mã hóa trong Orca Keyring). Khi có
-          từ 2 provider trở lên, plugin tự động chọn Judge khác họ model (Cross-Family) để chống
-          thiên vị.
-        </Text>
-
-        <Collapsible
-          title="Hướng dẫn lấy API Key & Cross-Family Judge"
-          defaultOpen={!status?.hasApiKey}
-        >
-          <Stack gap="xs">
-            <Text size="xs" weight="semibold">
-              • Google Gemini (key AIza... / AQ....):
-            </Text>
-            <Text size="xs" muted>
-              Google AI Studio (aistudio.google.com) → model khuyên dùng: gemini-3.5-flash-lite.
-            </Text>
-            <Text size="xs" weight="semibold">
-              • OpenAI (key sk-...):
-            </Text>
-            <Text size="xs" muted>
-              platform.openai.com/api-keys → model khuyên dùng: gpt-4o-mini.
-            </Text>
-            <Text size="xs" weight="semibold">
-              • Anthropic (key sk-ant-...):
-            </Text>
-            <Text size="xs" muted>
-              console.anthropic.com → model khuyên dùng: claude-3-5-haiku-latest.
-            </Text>
-            <Text size="xs" weight="semibold">
-              • Định tuyến Cross-Family tự động:
-            </Text>
-            <Text size="xs" muted>
-              Chấm Antigravity/Gemini sẽ ưu tiên OpenAI/Anthropic; chấm Codex ưu tiên
-              Gemini/Anthropic; chấm Claude ưu tiên Gemini/OpenAI. Lưu thêm key mới không ghi đè key
-              của provider khác.
-            </Text>
-          </Stack>
-        </Collapsible>
-
-        <Row gap="xs" wrap>
-          <Select
-            label="Provider"
-            value={provider}
-            options={[
-              { value: 'openai', label: 'OpenAI (gpt-4o-mini)' },
-              { value: 'gemini', label: 'Google Gemini (gemini-3.5-flash-lite)' },
-              { value: 'anthropic', label: 'Anthropic (claude-3-5-haiku-latest)' }
-            ]}
-            disabled={busy}
-            onChange={(v) => {
-              const nextProv = v as DeepEvalProvider
-              set(deepEvalProviderAtom, nextProv)
-              const existingModel = status?.providerStatuses?.find(
-                (s) => s.provider === nextProv
-              )?.model
-              set(deepEvalModelAtom, existingModel || DEFAULT_DEEPEVAL_MODELS[nextProv])
-            }}
-          />
-          <Input
-            label="Model"
-            value={model}
-            disabled={busy}
-            onChange={(v) => set(deepEvalModelAtom, v)}
-          />
-        </Row>
-
-        <Input
-          label="API Key"
-          type="password"
-          placeholder={
-            status?.providerStatuses?.find((s) => s.provider === provider)?.hasApiKey
-              ? `Đã có key cho ${PROVIDER_LABELS[provider]} (chỉ nhập nếu muốn đổi)`
-              : `Dán API Key ${PROVIDER_LABELS[provider]}...`
-          }
-          value={keyDraft}
+        <Select
+          label="Chế độ chọn AI Judge"
+          value={judgeMode}
+          options={modeOptions}
           disabled={busy}
-          onChange={(v) => set(deepEvalKeyAtom, v)}
+          onChange={(v) => set(judgeModeAtom, v as JudgeSelectionMode)}
         />
 
-        <Row justify="end">
+        <Row justify="between" align="center" gap="xs" wrap>
+          <Button
+            size="xs"
+            variant="outline"
+            disabled={busy}
+            onPress={() => {
+              void runAction(() => plugin.request('eval.refreshCliJudges'))
+            }}
+          >
+            Kiểm tra lại CLI
+          </Button>
           <Button
             size="xs"
             tone="accent"
             disabled={busy}
             onPress={() => {
               void runAction(async () => {
-                const res = await plugin.request('eval.saveDeepEvalConfig', {
-                  provider,
-                  model,
-                  apiKey: keyDraft || undefined
-                })
-                set(deepEvalKeyAtom, '')
+                const res = await plugin.request('eval.saveDeepEvalConfig', { judgeMode })
+                set(judgeModeAtom, null)
                 return res
               })
             }}
           >
-            Lưu cấu hình DeepEval
+            Lưu chế độ Judge
           </Button>
         </Row>
       </Stack>
@@ -856,14 +831,14 @@ function renderRunCard(run: EvaluatedRun, busy: boolean, deepEvalReady: boolean)
               disabled={busy || !deepEvalReady}
               tooltip={
                 deepEvalReady
-                  ? 'Chấm sâu 3 trục bằng DeepEval (tự động chọn Judge khác họ nếu có)'
-                  : 'Cài deepeval và nhập API Key ở trên để dùng'
+                  ? 'Chấm sâu 3 trục bằng CLI cục bộ (agy / claude / codex) — tự chọn khác họ nếu có'
+                  : 'Cần cài ít nhất 1 CLI (agy, claude hoặc codex) trên máy để chấm'
               }
               onPress={() => {
                 void runAction(() => plugin.request('eval.runDeepEval', { runId: run.id }))
               }}
             >
-              Chấm DeepEval
+              Chấm AI Judge
             </Button>
             <Button
               size="xs"
@@ -926,7 +901,7 @@ function renderRunCard(run: EvaluatedRun, busy: boolean, deepEvalReady: boolean)
         {run.userVote === 'down' && (
           <Stack gap="xs">
             <Text size="xs" muted>
-              Chọn nhanh lý do (tùy chọn, giúp hiệu chuẩn DeepEval):
+              Chọn nhanh lý do (tùy chọn, giúp hiệu chuẩn AI Judge):
             </Text>
             <Row gap="xs" wrap>
               {ALL_FEEDBACK_TAGS.map((tag) => {
@@ -951,7 +926,7 @@ function renderRunCard(run: EvaluatedRun, busy: boolean, deepEvalReady: boolean)
         {run.deepEval && (
           <Callout
             tone={deepEvalRedFlags.length > 0 ? 'warning' : 'accent'}
-            title={`Nhận xét DeepEval (${run.deepEval.stars.toFixed(1)}★${run.deepEval.judgeProvider ? ` · ${PROVIDER_LABELS[run.deepEval.judgeProvider]}` : ''})`}
+            title={`Nhận xét AI Judge (${run.deepEval.stars.toFixed(1)}★ · ${formatJudgeShortLabel(run.deepEval)})`}
           >
             <Stack gap="xs">
               {run.deepEval.dimensions ? (
@@ -968,7 +943,9 @@ function renderRunCard(run: EvaluatedRun, busy: boolean, deepEvalReady: boolean)
                     </Badge>
                   )}
                   {run.deepEval.crossFamily === false && (
-                    <Badge tone="warning">Cùng họ model</Badge>
+                    <Badge tone="warning">
+                      {run.deepEval.singleCliFallback ? 'Fallback 1 CLI (cùng họ)' : 'Cùng họ model'}
+                    </Badge>
                   )}
                 </Row>
               ) : null}

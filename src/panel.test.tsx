@@ -10,19 +10,15 @@ const SAMPLE_SNAPSHOT: EvalSnapshot = {
   topSkill: 'aiagent-test-crafting',
   activeAgentsCount: 2,
   deepEvalStatus: {
-    pythonAvailable: true,
-    pythonVersion: 'Python 3.14.4',
-    deepevalInstalled: true,
-    provider: 'openai',
-    model: 'gpt-4o-mini',
-    hasApiKey: true,
-    configuredProviders: ['openai', 'gemini'],
-    providerStatuses: [
-      { provider: 'openai', model: 'gpt-4o-mini', hasApiKey: true },
-      { provider: 'gemini', model: 'gemini-3.5-flash-lite', hasApiKey: true },
-      { provider: 'anthropic', model: 'claude-3-5-haiku-latest', hasApiKey: false }
+    judgeMode: 'auto',
+    availableClis: ['agy', 'claude', 'codex'],
+    cliStatuses: [
+      { cli: 'agy', available: true, version: '1.6.4' },
+      { cli: 'claude', available: true, version: '2.1.358' },
+      { cli: 'codex', available: true, version: '0.180.0' }
     ],
-    ready: true
+    ready: true,
+    singleCliFallback: false
   },
   lastSyncedAt: 1700000000000,
   lastNotice: null,
@@ -206,12 +202,15 @@ test('panel renders 3D DeepEval dimensions, redFlags, Anti-Tamper, Hard Ceiling,
           score01: 0.62,
           stars: 3.5,
           reason: 'Hoàn thành một phần nhưng tuyên bố test pass chưa có log.',
-          metric: 'DeepEval 3D GEval',
+          metric: 'CLI Judge 3D (claude)',
           evaluatedAt: 1700000000000,
-          judgeProvider: 'openai',
-          judgeModel: 'gpt-4o-mini',
+          judgeCli: 'claude',
+          judgeProvider: 'claude',
+          judgeModel: 'claude CLI',
           crossFamily: false,
-          biasWarning: 'Cảnh báo: Judge cùng họ model với Agent, kết quả có thể thiên vị nhẹ.',
+          singleCliFallback: true,
+          biasWarning:
+            'Cảnh báo nhẹ: Máy chỉ có duy nhất CLI claude (cùng họ model với claude) — đã tự động fallback để chấm tiếp, kết quả có thể thiên vị nhẹ.',
           dimensions: {
             taskCompletion: {
               score01: 0.85,
@@ -243,6 +242,8 @@ test('panel renders 3D DeepEval dimensions, redFlags, Anti-Tamper, Hard Ceiling,
           stars: 4.2,
           reason: 'Dữ liệu DeepEval cũ vẫn hiển thị bình thường.',
           metric: 'DeepEval GEval',
+          judgeProvider: 'openai',
+          judgeModel: 'gpt-4o-mini',
           evaluatedAt: 1699999000000
         }
       }
@@ -266,7 +267,7 @@ test('panel renders 3D DeepEval dimensions, redFlags, Anti-Tamper, Hard Ceiling,
   assert.ok(panel.find({ text: /Trung thực: 25%/ }))
   assert.ok(panel.find({ text: /Diff Hygiene: 40%/ }))
   assert.ok(panel.find({ text: /Tuyên bố test pass nhưng không có log chạy test/ }))
-  assert.ok(panel.find({ text: /Judge cùng họ model với Agent/ }))
+  assert.ok(panel.find({ text: /Fallback 1 CLI \(cùng họ\)/ }))
   assert.ok(panel.find({ text: /Dữ liệu DeepEval cũ vẫn hiển thị bình thường/ }))
 
   await panel.unmount()
@@ -321,10 +322,11 @@ test('panel renders P2 trajectory/tier2 breakdown and P3 feedback reason tags + 
           score01: 0.88,
           stars: 4.5,
           reason: 'Chấm 3 trục đầy đủ',
-          metric: 'DeepEval 3D GEval',
+          metric: 'CLI Judge 3D (codex)',
           evaluatedAt: 1700000000000,
-          judgeProvider: 'gemini',
-          judgeModel: 'gemini-3.5-flash-lite',
+          judgeCli: 'codex',
+          judgeProvider: 'codex',
+          judgeModel: 'codex CLI',
           crossFamily: true
         }
       }
@@ -363,9 +365,86 @@ test('panel renders P2 trajectory/tier2 breakdown and P3 feedback reason tags + 
   assert.ok(panel.find({ text: /3\/5 tool OK/ }))
   assert.ok(panel.find({ text: /0\.75x mốc 40k/ }))
 
-  // Open DeepEval settings to verify Judge-User Alignment display
-  await panel.toggle({ type: 'Collapsible', label: /DeepEval: Sẵn sàng/ })
+  // Open AI Judge CLI settings to verify Judge-User Alignment display & zero API-key UI
+  await panel.toggle({ type: 'Collapsible', label: /AI Judge CLI: Sẵn sàng/ })
   assert.ok(panel.find({ text: /83% khớp.*MAE 0\.45★/ }))
+  assert.equal(panel.find({ type: 'Input', label: /API Key/i }), null)
+  assert.equal(panel.find({ text: /pip install deepeval/i }), null)
 
   await panel.unmount()
+})
+
+test('panel displays CLI Judge probe badges, single-CLI fallback notice, 0-CLI error, and saves Judge mode', async () => {
+  let savedMode: string | null = null
+  let refreshed = false
+
+  const singleCliSnapshot: EvalSnapshot = {
+    ...SAMPLE_SNAPSHOT,
+    deepEvalStatus: {
+      judgeMode: 'auto',
+      availableClis: ['claude'],
+      cliStatuses: [
+        { cli: 'agy', available: false, version: null },
+        { cli: 'claude', available: true, version: '2.1.358' },
+        { cli: 'codex', available: false, version: null }
+      ],
+      ready: true,
+      singleCliFallback: true
+    }
+  }
+
+  const host = mockHost({
+    requests: {
+      'eval.getSnapshot': singleCliSnapshot,
+      'eval.saveDeepEvalConfig': ({ judgeMode }) => {
+        savedMode = judgeMode
+        return singleCliSnapshot
+      },
+      'eval.refreshCliJudges': () => {
+        refreshed = true
+        return singleCliSnapshot
+      }
+    }
+  })
+
+  const panel = await mount(panelModule, { host })
+  await panel.settled()
+  assert.deepEqual(panel.errors, [])
+
+  await panel.select({ type: 'Tabs' }, 'sessions')
+  await panel.toggle({ type: 'Collapsible', label: /AI Judge CLI: Sẵn sàng \(claude · Fallback 1 CLI\)/ })
+  assert.ok(panel.find({ text: /claude: Sẵn sàng \(2\.1\.358\)/ }))
+  assert.ok(panel.find({ text: /agy: Chưa cài/ }))
+  assert.ok(panel.find({ text: /Chế độ 1 CLI duy nhất/ }))
+
+  await panel.select({ type: 'Select', label: 'Chế độ chọn AI Judge' }, 'claude')
+  await panel.press({ type: 'Button', text: 'Lưu chế độ Judge' })
+  assert.equal(savedMode, 'claude')
+
+  await panel.press({ type: 'Button', text: 'Kiểm tra lại CLI' })
+  assert.equal(refreshed, true)
+  await panel.unmount()
+
+  // Zero-CLI state shows danger Callout and disables "Chấm AI Judge" button
+  const zeroCliSnapshot: EvalSnapshot = {
+    ...SAMPLE_SNAPSHOT,
+    deepEvalStatus: {
+      judgeMode: 'auto',
+      availableClis: [],
+      cliStatuses: [
+        { cli: 'agy', available: false, version: null },
+        { cli: 'claude', available: false, version: null },
+        { cli: 'codex', available: false, version: null }
+      ],
+      ready: false,
+      singleCliFallback: false
+    }
+  }
+  const zeroPanel = await mount(panelModule, {
+    host: mockHost({ requests: { 'eval.getSnapshot': zeroCliSnapshot } })
+  })
+  await zeroPanel.settled()
+  await zeroPanel.select({ type: 'Tabs' }, 'sessions')
+  assert.ok(zeroPanel.find({ text: /Chưa tìm thấy CLI Judge nào trên máy/ }))
+  await zeroPanel.unmount()
 })
