@@ -165,7 +165,10 @@ export function detectAntiTamperSignals(
 
 export type HardCeilingInput = {
   taskMode: TaskMode
+  taskType?: TaskType
   outcome: EvalOutcome
+  firstPass?: boolean
+  reworkCount?: number
   buildSignal: BuildSignal
   testSignal: TestSignal
   diffFiles: number
@@ -178,8 +181,8 @@ export type HardCeilingInput = {
 
 /**
  * Evaluates deterministic Tier-1 Hard Ceilings applied consistently after heuristic, DeepEval, and user votes.
- * Formula: Collect all triggered gate ceilings and enforce the lowest (strictest) star cap.
- * Warning: QA tasks are exempt from code diff/build/test requirements, while still respecting failure/tamper caps.
+ * Formula: Enforce tamper (2.0★), failure/test-fail (2.5★), failed-code 0-diff (2.8★), and untested-diff (3.8★/4.2★) caps.
+ * Warning: Non-code (orchestration/QA/research/review/ops) and non-failed 0-diff runs are never forced to 2.8★.
  */
 export function evaluateHardCeiling(input: HardCeilingInput): HardCeilingInfo | null {
   const candidates: HardCeilingInfo[] = []
@@ -213,12 +216,20 @@ export function evaluateHardCeiling(input: HardCeilingInput): HardCeilingInfo | 
 
   const hasDiff = input.diffFiles > 0 || input.diffInsertions + input.diffDeletions > 0
   const hasBuildOrTestPass = input.buildSignal === 'pass' || input.testSignal === 'pass'
+  const isNonCodeTask =
+    input.taskMode === 'qa' ||
+    (!hasDiff && (input.taskType === 'review' || input.taskType === 'ops'))
+  const isFailedOrIncompleteCodeTask =
+    !isNonCodeTask &&
+    (input.outcome === 'interruption' ||
+      input.firstPass === false ||
+      (input.reworkCount ?? 0) > 0)
 
-  if (input.taskMode === 'code') {
-    if (!hasDiff && input.outcome !== 'unconfirmed') {
+  if (!isNonCodeTask) {
+    if (!hasDiff && isFailedOrIncompleteCodeTask && input.outcome !== 'unconfirmed') {
       candidates.push({
         cap: 2.8,
-        reason: 'Khóa trần 2.8★: Tác vụ code nhưng chưa ghi nhận thay đổi mã nguồn (diff = 0)'
+        reason: 'Khóa trần 2.8★: Tác vụ code chưa hoàn tất và không có thay đổi mã nguồn (diff = 0)'
       })
     } else if (!hasBuildOrTestPass) {
       if (input.hasDeepEval) {
@@ -226,14 +237,19 @@ export function evaluateHardCeiling(input: HardCeilingInput): HardCeilingInfo | 
           cap: 4.2,
           reason: 'Khóa trần 4.2★: Tác vụ code đã chấm DeepEval nhưng chưa có log build/test đạt'
         })
-      } else if (input.confidence !== 'unverified') {
+      } else if (hasDiff && input.confidence !== 'unverified') {
         candidates.push({
           cap: 3.8,
           reason: 'Khóa trần 3.8★: Tác vụ code có diff nhưng chưa có log build/test đạt'
         })
+      } else if (input.confidence === 'partial') {
+        candidates.push({
+          cap: 4.2,
+          reason: 'Khóa trần 4.2★: Kiểm chứng một phần (chưa chấm DeepEval)'
+        })
       }
     }
-  } else if (input.confidence === 'partial' && !input.hasDeepEval) {
+  } else if (input.confidence === 'partial' && !input.hasDeepEval && !hasBuildOrTestPass) {
     candidates.push({
       cap: 4.2,
       reason: 'Khóa trần 4.2★: Kiểm chứng một phần (chưa chấm DeepEval)'

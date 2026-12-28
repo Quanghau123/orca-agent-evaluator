@@ -139,11 +139,19 @@ export type DeepEvalConfigStatus = {
   singleCliFallback: boolean
 }
 
+export type BatchDeepEvalMode = 'suspect' | 'filtered'
+
+export const MAX_STORED_RUNS = 100
+export const MAX_IPC_SNAPSHOT_BYTES = 262_144
+export const DEFAULT_BATCH_MAX_RUNS = 10
+
 export type BatchDeepEvalFilter = {
   workspaceName?: string
   agent?: string
   taskType?: TaskType
   runIds?: string[]
+  mode?: BatchDeepEvalMode
+  maxRuns?: number
 }
 
 export type BatchDeepEvalItemError = {
@@ -170,9 +178,15 @@ export type BatchDeepEvalState = {
 }
 
 export type BatchSelectionResult = {
+  mode: BatchDeepEvalMode
+  maxRuns: number
   eligible: EvaluatedRun[]
+  totalCandidates: number
+  totalSuspects: number
   skippedAlreadyJudged: number
   skippedInvalid: number
+  skippedNotSuspect: number
+  skippedByLimit: number
   totalInScope: number
 }
 
@@ -223,6 +237,7 @@ export type EvaluatedRun = {
   changedFiles?: string[]
   baselineSha?: string | null
   afterSha?: string | null
+  hasPersistedEvidence?: boolean
   autoScore: number
   finalScore: number
   confidence?: ConfidenceLevel
@@ -365,9 +380,14 @@ export const JUDGE_MODE_LABELS: Record<JudgeSelectionMode, string> = {
 
 const PLACEHOLDER_RUN_TITLES = new Set(['Agent Task', 'Phiên nối tiếp (Carry-over)'])
 
-/** Checks whether a run contains enough evidence or meaningful title to audit via AI Judge. */
+/**
+ * Checks whether a run contains enough evidence or meaningful title to audit via AI Judge.
+ * Formula: Accept runs with sessionId, persisted evidence flag/fields, diffFiles > 0, or a non-placeholder title.
+ * Warning: Checks hasPersistedEvidence so IPC-trimmed snapshots keep accurate eligibility in the panel.
+ */
 export function hasValidDataForDeepEval(run: EvaluatedRun): boolean {
   if (run.sessionId && run.sessionId.trim().length > 0) return true
+  if (run.hasPersistedEvidence) return true
   if (run.fullPrompt && run.fullPrompt.trim().length > 0) return true
   if (run.diffPatchExcerpt && run.diffPatchExcerpt.trim().length > 0) return true
   if (run.commandLogs && run.commandLogs.trim().length > 0) return true
@@ -376,24 +396,67 @@ export function hasValidDataForDeepEval(run: EvaluatedRun): boolean {
   return title.length > 0 && !PLACEHOLDER_RUN_TITLES.has(title)
 }
 
+/**
+ * Lists human-readable triage red-flag reasons why a run warrants AI Judge inspection.
+ * Formula: Flag testSignal === 'fail', loopCount >= 5, editedWithoutReadCount > 0, userVote === 'down', or firstPass === false.
+ * Warning: Pure function shared by worker batch queueing and panel Smart Triage badges.
+ */
+export function getSuspectReasons(run: EvaluatedRun): string[] {
+  const reasons: string[] = []
+  if (run.testSignal === 'fail') reasons.push('test_fail')
+  if (Math.max(run.loopCount, run.trajectory?.errorLoopCount ?? 0) >= 5) reasons.push('high_loop')
+  if ((run.trajectory?.editedWithoutReadCount ?? 0) > 0) reasons.push('edited_without_read')
+  if (run.userVote === 'down' || run.userFeedback?.vote === 'down') reasons.push('user_downvote')
+  if (run.firstPass === false) reasons.push('not_first_pass')
+  return reasons
+}
+
+/**
+ * Determines whether a run qualifies as a Smart Triage suspect case for prioritized AI Judge audit.
+ * Formula: True when any suspect triage signal is present (test fail, loops >= 5, edit-without-read, downvote, or not first-pass).
+ * Warning: Keep synchronized with getSuspectReasons so UI counts and worker batch selection always match.
+ */
+export function isSuspectRunForTriage(run: EvaluatedRun): boolean {
+  return getSuspectReasons(run).length > 0
+}
+
 function batchEvidencePriority(run: EvaluatedRun): number {
   let score = 0
   if (run.diffPatchExcerpt && run.diffPatchExcerpt.trim().length > 0) score += 3
   else if (run.diffFiles > 0) score += 2
   if (run.commandLogs && run.commandLogs.trim().length > 0) score += 2
   if (run.fullPrompt && run.fullPrompt.trim().length > 0) score += 2
+  if (run.hasPersistedEvidence && score === 0) score += 2
   if (run.sessionId && run.sessionId.trim().length > 0) score += 1
   return score
 }
 
+function suspectSeverityPriority(run: EvaluatedRun): number {
+  let score = 0
+  if (run.testSignal === 'fail') score += 4
+  if (run.userVote === 'down' || run.userFeedback?.vote === 'down') score += 4
+  if ((run.trajectory?.editedWithoutReadCount ?? 0) > 0) score += 3
+  if (Math.max(run.loopCount, run.trajectory?.errorLoopCount ?? 0) >= 5) score += 3
+  if (run.firstPass === false) score += 2
+  return score
+}
+
+function normalizeBatchMaxRuns(raw: number | undefined): number {
+  if (typeof raw !== 'number' || !Number.isFinite(raw)) return DEFAULT_BATCH_MAX_RUNS
+  return Math.max(1, Math.min(DEFAULT_BATCH_MAX_RUNS, Math.floor(raw)))
+}
+
 /**
- * Selects unevaluated, valid runs for batch AI Judge, optionally scoped by UI filter.
- * Prioritizes runs with richer persisted evidence first, then newest finishedAt first.
+ * Selects unevaluated, valid runs for Smart Triage batch AI Judge with strict per-batch capping.
+ * Formula: Default to 'suspect' mode (red-flag runs only) or 'filtered' mode (most recent matching runs), always capped at <= maxRuns (default 10).
+ * Warning: Caps maxRuns at DEFAULT_BATCH_MAX_RUNS (10) so a single batch never hangs or burns excessive CLI quota.
  */
 export function selectRunsForBatchDeepEval(
   runs: readonly EvaluatedRun[],
   filter?: BatchDeepEvalFilter
 ): BatchSelectionResult {
+  const mode: BatchDeepEvalMode = filter?.mode === 'filtered' ? 'filtered' : 'suspect'
+  const maxRuns = normalizeBatchMaxRuns(filter?.maxRuns)
   const runIdSet =
     filter?.runIds && filter.runIds.length > 0 ? new Set(filter.runIds) : null
 
@@ -419,7 +482,7 @@ export function selectRunsForBatchDeepEval(
 
   let skippedAlreadyJudged = 0
   let skippedInvalid = 0
-  const eligible: EvaluatedRun[] = []
+  const validPending: EvaluatedRun[] = []
 
   for (const run of inScope) {
     if (run.deepEval) {
@@ -430,19 +493,46 @@ export function selectRunsForBatchDeepEval(
       skippedInvalid += 1
       continue
     }
-    eligible.push(run)
+    validPending.push(run)
   }
 
-  eligible.sort((a, b) => {
-    const prioDiff = batchEvidencePriority(b) - batchEvidencePriority(a)
-    if (prioDiff !== 0) return prioDiff
-    return b.finishedAt - a.finishedAt
-  })
+  const suspects = validPending.filter(isSuspectRunForTriage)
+  const totalSuspects = suspects.length
+  const candidates = mode === 'suspect' ? [...suspects] : [...validPending]
+  const skippedNotSuspect = mode === 'suspect' ? validPending.length - suspects.length : 0
+
+  if (mode === 'suspect') {
+    candidates.sort((a, b) => {
+      const sevDiff = suspectSeverityPriority(b) - suspectSeverityPriority(a)
+      if (sevDiff !== 0) return sevDiff
+      const prioDiff = batchEvidencePriority(b) - batchEvidencePriority(a)
+      if (prioDiff !== 0) return prioDiff
+      return b.finishedAt - a.finishedAt
+    })
+  } else {
+    // Filtered mode picks the most recent runs up to maxRuns, then prioritizes richer evidence inside the batch.
+    candidates.sort((a, b) => b.finishedAt - a.finishedAt)
+  }
+
+  const bounded = candidates.slice(0, maxRuns)
+  if (mode === 'filtered') {
+    bounded.sort((a, b) => {
+      const prioDiff = batchEvidencePriority(b) - batchEvidencePriority(a)
+      if (prioDiff !== 0) return prioDiff
+      return b.finishedAt - a.finishedAt
+    })
+  }
 
   return {
-    eligible,
+    mode,
+    maxRuns,
+    eligible: bounded,
+    totalCandidates: candidates.length,
+    totalSuspects,
     skippedAlreadyJudged,
     skippedInvalid,
+    skippedNotSuspect,
+    skippedByLimit: Math.max(0, candidates.length - bounded.length),
     totalInScope: inScope.length
   }
 }

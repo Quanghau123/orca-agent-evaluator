@@ -664,36 +664,52 @@ test('panel displays CLI Judge probe badges, single-CLI fallback notice, 0-CLI e
   })
   await zeroPanel.settled()
   assert.ok(zeroPanel.find({ text: /Chưa tìm thấy CLI Judge nào trên máy/ }))
-  const disabledBatchBtn = zeroPanel.find({ type: 'Button', text: /Chấm tất cả AI Judge \(1\)/ })
+  const disabledBatchBtn = zeroPanel.find({ type: 'Button', text: /Chấm AI Judge ca nghi ngờ \(0\)/ })
   assert.ok(disabledBatchBtn)
   assert.equal(disabledBatchBtn?.disabled, true)
   await zeroPanel.unmount()
 })
 
-test('panel Batch AI Judge button tracks unevaluated count by filter, shows realtime progress, supports cancel, and renders partial error summary', async () => {
+test('panel Smart Triage AI Judge defaults to suspect runs (<= 10), supports filtered mode (<= 10), realtime progress, cancel, and error summary', async () => {
   let batchRequestFilter: unknown = null
   let cancelCalled = false
 
   const batchSnapshot: EvalSnapshot = {
     ...SAMPLE_SNAPSHOT,
-    totalRuns: 3,
+    totalRuns: 4,
     runs: [
       {
         ...BASE_RUN,
-        id: 'r_pending_1',
+        id: 'r_suspect_1',
         workspaceName: 'RepoA',
         agent: 'claude',
-        title: 'Pending Claude bugfix',
+        title: 'Suspect Claude bugfix (test fail)',
         taskType: 'bugfix',
+        testSignal: 'fail',
+        firstPass: false,
+        finishedAt: 400_000
+      },
+      {
+        ...BASE_RUN,
+        id: 'r_suspect_2',
+        workspaceName: 'RepoB',
+        agent: 'codex',
+        title: 'Suspect Codex feature (high loop)',
+        taskType: 'feature',
+        loopCount: 6,
         finishedAt: 300_000
       },
       {
         ...BASE_RUN,
-        id: 'r_pending_2',
-        workspaceName: 'RepoB',
-        agent: 'codex',
-        title: 'Pending Codex feature',
-        taskType: 'feature',
+        id: 'r_clean_pending',
+        workspaceName: 'RepoA',
+        agent: 'claude',
+        title: 'Clean pending Claude run',
+        taskType: 'bugfix',
+        testSignal: 'pass',
+        loopCount: 0,
+        firstPass: true,
+        userVote: null,
         finishedAt: 200_000
       },
       {
@@ -703,6 +719,7 @@ test('panel Batch AI Judge button tracks unevaluated count by filter, shows real
         agent: 'claude',
         title: 'Already judged run',
         taskType: 'bugfix',
+        testSignal: 'fail',
         finishedAt: 100_000,
         deepEval: {
           score01: 0.9,
@@ -720,7 +737,7 @@ test('panel Batch AI Judge button tracks unevaluated count by filter, shows real
 
   const runningSnapshot: EvalSnapshot = {
     ...batchSnapshot,
-    lastNotice: 'Đang chấm AI Judge 1/1: "Pending Claude bugfix"...',
+    lastNotice: 'Đang chấm AI Judge (ca nghi ngờ) 1/1: "Suspect Claude bugfix (test fail)"...',
     batchDeepEval: {
       running: true,
       cancelRequested: false,
@@ -730,9 +747,9 @@ test('panel Batch AI Judge button tracks unevaluated count by filter, shows real
       succeeded: 0,
       failed: 0,
       skipped: 1,
-      currentRunId: 'r_pending_1',
-      currentTitle: 'Pending Claude bugfix',
-      message: 'Đang chấm AI Judge 1/1: "Pending Claude bugfix"...',
+      currentRunId: 'r_suspect_1',
+      currentTitle: 'Suspect Claude bugfix (test fail)',
+      message: 'Đang chấm AI Judge (ca nghi ngờ) 1/1: "Suspect Claude bugfix (test fail)"...',
       errors: [],
       startedAt: 1700000000000,
       finishedAt: null
@@ -764,23 +781,34 @@ test('panel Batch AI Judge button tracks unevaluated count by filter, shows real
   await panel.settled()
   assert.deepEqual(panel.errors, [])
 
-  // Shows 2 unevaluated runs in Block 1 immediately
-  const allPendingBtn = panel.find({ type: 'Button', text: 'Chấm tất cả AI Judge (2)' })
-  assert.ok(allPendingBtn)
-  assert.equal(allPendingBtn?.disabled, false)
+  // Default Smart Triage counts ONLY the 2 unevaluated suspect runs (excludes clean_pending & already_judged)
+  const suspectBtn = panel.find({ type: 'Button', text: 'Chấm AI Judge ca nghi ngờ (2)' })
+  assert.ok(suspectBtn)
+  assert.equal(suspectBtn?.disabled, false)
+  assert.ok(panel.find({ text: 'Cần soi' }))
 
-  // Filtering by Project = RepoA updates count to 1 and passes filter on click
+  // Switching to "Theo bộ lọc" includes all 3 unevaluated runs in scope
+  await panel.select({ type: 'Select', label: 'Chế độ chấm AI Judge' }, 'filtered')
+  const filteredModeBtn = panel.find({ type: 'Button', text: 'Chấm AI Judge theo bộ lọc (3)' })
+  assert.ok(filteredModeBtn)
+
+  // Switch back to suspect mode and filter by Project = RepoA -> narrows suspect count to 1
+  await panel.select({ type: 'Select', label: 'Chế độ chấm AI Judge' }, 'suspect')
   await panel.select({ type: 'Select', label: 'Lọc theo Dự án' }, 'RepoA')
-  const filteredBtn = panel.find({ type: 'Button', text: 'Chấm tất cả AI Judge (1)' })
-  assert.ok(filteredBtn)
-  assert.equal(filteredBtn?.disabled, false)
+  const filteredSuspectBtn = panel.find({ type: 'Button', text: 'Chấm AI Judge ca nghi ngờ (1)' })
+  assert.ok(filteredSuspectBtn)
+  assert.equal(filteredSuspectBtn?.disabled, false)
 
-  await panel.press(filteredBtn!)
-  assert.deepEqual(batchRequestFilter, { workspaceName: 'RepoA' })
+  await panel.press(filteredSuspectBtn!)
+  assert.deepEqual(batchRequestFilter, {
+    workspaceName: 'RepoA',
+    mode: 'suspect',
+    maxRuns: 10
+  })
 
   // While running: progress callout appears, batch button & single-run button are disabled, cancel button works
   assert.ok(panel.find({ text: /Đang chấm AI Judge hàng loạt \(0\/1\)/ }))
-  assert.ok(panel.find({ text: /Đang chấm AI Judge 1\/1/ }))
+  assert.ok(panel.find({ text: /Đang chấm AI Judge \(ca nghi ngờ\) 1\/1/ }))
   const runningBatchBtn = panel.find({ type: 'Button', text: /Đang chấm AI Judge \(0\/1\)/ })
   assert.ok(runningBatchBtn)
   assert.equal(runningBatchBtn?.disabled, true)
@@ -793,7 +821,7 @@ test('panel Batch AI Judge button tracks unevaluated count by filter, shows real
   assert.ok(stoppingBtn)
   assert.equal(stoppingBtn?.disabled, true)
 
-  // Realtime completion snapshot with partial failure shows error summary & disables button when 0 pending
+  // Realtime completion snapshot with partial failure shows error summary & disables button when 0 suspect pending
   await panel.post('eval.snapshot', {
     ...batchSnapshot,
     runs: batchSnapshot.runs.map((r) => ({
@@ -821,8 +849,8 @@ test('panel Batch AI Judge button tracks unevaluated count by filter, shows real
       message: 'Hoàn tất chấm AI Judge hàng loạt: đã chấm 1/2, bỏ qua 1, lỗi 1.',
       errors: [
         {
-          runId: 'r_pending_2',
-          title: 'Pending Codex feature',
+          runId: 'r_suspect_2',
+          title: 'Suspect Codex feature (high loop)',
           message: 'Codex CLI timeout'
         }
       ],
@@ -832,10 +860,65 @@ test('panel Batch AI Judge button tracks unevaluated count by filter, shows real
   })
 
   assert.ok(panel.find({ text: /Chấm AI Judge hàng loạt hoàn tất \(1 lỗi\)/ }))
-  assert.ok(panel.find({ text: /Pending Codex feature: Codex CLI timeout/ }))
-  const zeroPendingBtn = panel.find({ type: 'Button', text: 'Chấm tất cả AI Judge (0)' })
+  assert.ok(panel.find({ text: /Suspect Codex feature \(high loop\): Codex CLI timeout/ }))
+  const zeroPendingBtn = panel.find({ type: 'Button', text: 'Chấm AI Judge ca nghi ngờ (0)' })
   assert.ok(zeroPendingBtn)
   assert.equal(zeroPendingBtn?.disabled, true)
+
+  await panel.unmount()
+})
+
+test('panel caps Smart Triage and filtered batch AI Judge button count strictly at 10 when > 10 runs exist', async () => {
+  let receivedFilter: unknown = null
+  const fifteenSuspects: EvaluatedRun[] = Array.from({ length: 15 }, (_, i) => ({
+    ...BASE_RUN,
+    id: `sus_${i + 1}`,
+    title: `Suspect run #${i + 1}`,
+    testSignal: 'fail',
+    firstPass: false,
+    finishedAt: 1_700_000_000_000 + (i + 1) * 10_000
+  }))
+  const fiveClean: EvaluatedRun[] = Array.from({ length: 5 }, (_, i) => ({
+    ...BASE_RUN,
+    id: `cln_${i + 1}`,
+    title: `Clean run #${i + 1}`,
+    testSignal: 'pass',
+    firstPass: true,
+    loopCount: 0,
+    userVote: null,
+    finishedAt: 1_700_000_200_000 + (i + 1) * 10_000
+  }))
+  const snap: EvalSnapshot = {
+    ...SAMPLE_SNAPSHOT,
+    totalRuns: 20,
+    runs: [...fifteenSuspects, ...fiveClean]
+  }
+  const host = mockHost({
+    requests: {
+      'eval.getSnapshot': snap,
+      'eval.runBatchDeepEval': (input) => {
+        receivedFilter = input
+        return snap
+      }
+    }
+  })
+  const panel = await mount(panelModule, { host })
+  await panel.settled()
+  assert.deepEqual(panel.errors, [])
+
+  // 15 suspects exist -> button strictly caps at 10 and summary clearly states 15 suspects / max 10
+  const capSuspectBtn = panel.find({ type: 'Button', text: 'Chấm AI Judge ca nghi ngờ (10)' })
+  assert.ok(capSuspectBtn)
+  assert.ok(panel.find({ text: /Smart Triage: 15 ca nghi ngờ.*sẽ chấm 10 phiên/ }))
+
+  // Switch to filtered mode: 20 unevaluated runs exist -> still strictly caps at 10
+  await panel.select({ type: 'Select', label: 'Chế độ chấm AI Judge' }, 'filtered')
+  const capFilteredBtn = panel.find({ type: 'Button', text: 'Chấm AI Judge theo bộ lọc (10)' })
+  assert.ok(capFilteredBtn)
+  assert.ok(panel.find({ text: /Sẽ chấm 10\/20 phiên gần nhất/ }))
+
+  await panel.press(capFilteredBtn!)
+  assert.deepEqual(receivedFilter, { mode: 'filtered', maxRuns: 10 })
 
   await panel.unmount()
 })

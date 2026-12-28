@@ -217,9 +217,16 @@ export function computeAutoScore(input: ScoreInput): {
     deepEval: input.deepEval
   })
 
+  const hasDiff = diffFiles > 0 || input.diffInsertions + input.diffDeletions > 0
+  const isNonCodeRun =
+    taskMode === 'qa' || (!hasDiff && (taskType === 'review' || taskType === 'ops'))
+
   const ceiling = evaluateHardCeiling({
     taskMode,
+    taskType,
     outcome: input.outcome,
+    firstPass: input.firstPass,
+    reworkCount: input.reworkCount,
     buildSignal,
     testSignal: input.testSignal,
     diffFiles,
@@ -275,7 +282,7 @@ export function computeAutoScore(input: ScoreInput): {
   } else if (buildSignal === 'fail') {
     outcomePts = Math.max(0, outcomePts - 12)
     reasons.push('Build / typecheck bị lỗi')
-  } else if (taskMode === 'code' && !input.deepEval) {
+  } else if (!isNonCodeRun && hasDiff && !input.deepEval) {
     reasons.push('Chưa thấy log chạy build/test')
   }
 
@@ -338,7 +345,7 @@ export function computeAutoScore(input: ScoreInput): {
       (input.testSignal === 'pass' ||
         buildSignal === 'pass' ||
         Boolean(input.deepEval) ||
-        (taskMode === 'qa' && input.outcome === 'success'))
+        (isNonCodeRun && input.outcome === 'success'))
 
     if (isWasteOutcome) {
       if (tokenRatio <= 1.0) tokenPts = 7
