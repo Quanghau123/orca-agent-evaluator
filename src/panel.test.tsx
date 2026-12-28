@@ -1,6 +1,47 @@
 import { assert, mockHost, mount, test } from 'orca/testing'
-import type { EvalSnapshot } from './protocol'
+import type { EvalSnapshot, EvaluatedRun } from './protocol'
 import * as panelModule from './panel'
+
+const BASE_RUN: EvaluatedRun = {
+  id: 'r1',
+  sessionId: 's1',
+  terminalId: 't1',
+  agent: 'claude',
+  workspaceId: 'w1',
+  workspaceName: 'Repo',
+  title: 'Fix lock race',
+  taskType: 'bugfix',
+  taskMode: 'code',
+  skillsUsed: ['aiagent-test-crafting'],
+  outcome: 'success',
+  firstPass: true,
+  reworkCount: 0,
+  blockedCount: 0,
+  toolCallCount: 4,
+  loopCount: 0,
+  durationMs: 120_000,
+  totalTokens: 10_000,
+  diffFiles: 1,
+  diffInsertions: 20,
+  diffDeletions: 5,
+  testSignal: 'pass',
+  buildSignal: 'pass',
+  autoScore: 4.8,
+  finalScore: 4.8,
+  confidence: 'verified',
+  userVote: null,
+  breakdown: {
+    outcomePts: 40,
+    cleanlinessPts: 23,
+    tokenPts: 15,
+    speedPts: 15,
+    total100: 93,
+    voteDelta: 0
+  },
+  reasons: ['Agent hoàn thành phiên chạy', 'Test chạy đạt 100%'],
+  startedAt: 1000,
+  finishedAt: 121_000
+}
 
 const SAMPLE_SNAPSHOT: EvalSnapshot = {
   totalRuns: 2,
@@ -22,48 +63,7 @@ const SAMPLE_SNAPSHOT: EvalSnapshot = {
   },
   lastSyncedAt: 1700000000000,
   lastNotice: null,
-  runs: [
-    {
-      id: 'r1',
-      sessionId: 's1',
-      terminalId: 't1',
-      agent: 'claude',
-      workspaceId: 'w1',
-      workspaceName: 'Repo',
-      title: 'Fix lock race',
-      taskType: 'bugfix',
-      taskMode: 'code',
-      skillsUsed: ['aiagent-test-crafting'],
-      outcome: 'success',
-      firstPass: true,
-      reworkCount: 0,
-      blockedCount: 0,
-      toolCallCount: 4,
-      loopCount: 0,
-      durationMs: 120_000,
-      totalTokens: 10_000,
-      diffFiles: 1,
-      diffInsertions: 20,
-      diffDeletions: 5,
-      testSignal: 'pass',
-      buildSignal: 'pass',
-      autoScore: 4.8,
-      finalScore: 4.8,
-      confidence: 'verified',
-      userVote: null,
-      breakdown: {
-        outcomePts: 40,
-        cleanlinessPts: 23,
-        tokenPts: 15,
-        speedPts: 15,
-        total100: 93,
-        voteDelta: 0
-      },
-      reasons: ['Agent hoàn thành phiên chạy', 'Test chạy đạt 100%'],
-      startedAt: 1000,
-      finishedAt: 121_000
-    }
-  ],
+  runs: [BASE_RUN],
   matrix: [
     {
       agent: 'claude',
@@ -127,7 +127,7 @@ const SAMPLE_SNAPSHOT: EvalSnapshot = {
   }
 }
 
-test('panel renders 3 tabs, displays recommendations, and sends vote & taskMode override requests', async () => {
+test('panel renders 3 distinct sections, collapsible analytics sub-tabs, and sends vote & taskMode override requests', async () => {
   let voted: { runId: string; vote: string | null } | null = null
   let modeChanged: { runId: string; taskMode: string } | null = null
   const host = mockHost({
@@ -147,18 +147,42 @@ test('panel renders 3 tabs, displays recommendations, and sends vote & taskMode 
   const panel = await mount(panelModule, { host })
   await panel.settled()
   assert.deepEqual(panel.errors, [])
+  assert.deepEqual(panel.warnings, [])
+
+  // All 3 distinct blocks render simultaneously with clear headings
+  assert.ok(panel.find({ type: 'Heading', text: 'Tổng quan & Điều khiển' }))
+  assert.ok(panel.find({ type: 'Heading', text: 'Hiệu suất Agent & Tác động Skill' }))
+  assert.ok(panel.find({ type: 'Heading', text: 'Danh sách Phiên làm việc' }))
+
+  // Block 2: Agent performance sub-tab & Skill impact sub-tab + collapse/expand toggle
   assert.ok(panel.find({ text: /4\.8★/ }))
   assert.ok(panel.find({ text: /claude đạt 4\.8★ dựa trên 1 phiên/ }))
+  await panel.select({ type: 'Tabs', label: 'Phân tích Hiệu suất & Skill' }, 'skills')
+  assert.deepEqual(panel.rowsOf({ type: 'Table', label: 'Thống kê hiệu quả Skill' }), [
+    'aiagent-test-crafting'
+  ])
+  assert.ok(panel.find({ text: /Khi bật Skill này/ }))
 
-  // Switch to Sessions tab, verify badges, override selects, and vote.
-  await panel.select({ type: 'Tabs' }, 'sessions')
+  // Collapse Block 2 to save vertical space, then re-expand
+  await panel.press({ type: 'Button', text: 'Thu gọn' })
+  assert.equal(panel.find({ type: 'Tabs', label: 'Phân tích Hiệu suất & Skill' }), null)
+  assert.ok(panel.find({ text: /Agent dẫn đầu: claude · Skill nổi bật: aiagent-test-crafting/ }))
+  await panel.press({ type: 'Button', text: 'Mở rộng' })
+  assert.ok(panel.find({ type: 'Tabs', label: 'Phân tích Hiệu suất & Skill' }))
+
+  // Block 3: Session card summary, expandable details, override selects, and vote
   assert.ok(panel.find({ text: 'Fix lock race' }))
+  assert.ok(panel.find({ text: /Repo · claude · Bugfix/ }))
   assert.ok(panel.find({ text: 'skill: aiagent-test-crafting' }))
   assert.ok(panel.find({ text: 'Build đạt' }))
-  await panel.toggle({ type: 'Collapsible', label: 'Xem lý do chấm điểm & Chỉnh sửa' })
+  // Detailed breakdown is hidden until expanded
+  assert.equal(panel.find({ text: /40\/40 đ/ }), null)
+  await panel.toggle({
+    type: 'Collapsible',
+    label: 'Chi tiết chấm điểm, nhận xét AI & Chỉnh sửa'
+  })
   assert.ok(panel.find({ text: /40\/40 đ/ }))
   assert.ok(panel.find({ text: /93\/100 đ/ }))
-  assert.equal(panel.find({ type: 'Input', label: /Gắn \/ sửa Skills/i }), null)
   assert.ok(panel.find({ type: 'Select', label: 'Đổi loại việc' }))
   assert.ok(panel.find({ type: 'Select', label: 'Chế độ tác vụ' }))
   await panel.select({ type: 'Select', label: 'Chế độ tác vụ' }, 'qa')
@@ -167,25 +191,203 @@ test('panel renders 3 tabs, displays recommendations, and sends vote & taskMode 
   await panel.press({ type: 'Button', text: 'Tốt' })
   assert.deepEqual(voted, { runId: 'r1', vote: 'up' })
 
-  // Switch to Skills tab and verify skill row & explanation card render.
-  await panel.select({ type: 'Tabs' }, 'skills')
-  assert.deepEqual(panel.rowsOf({ type: 'Table' }), ['aiagent-test-crafting'])
-  assert.ok(panel.find({ text: /Khi bật Skill này/ }))
+  await panel.unmount()
+})
+
+test('panel paginates 10 most recent runs per page and supports Prev/Next navigation', async () => {
+  const manyRuns: EvaluatedRun[] = Array.from({ length: 25 }, (_, i) => ({
+    ...BASE_RUN,
+    id: `run_${i + 1}`,
+    title: `Session #${String(i + 1).padStart(2, '0')}`,
+    workspaceName: i % 2 === 0 ? 'RepoAlpha' : 'RepoBeta',
+    finishedAt: 1_700_000_000_000 + (i + 1) * 60_000
+  }))
+
+  const host = mockHost({
+    requests: {
+      'eval.getSnapshot': {
+        ...SAMPLE_SNAPSHOT,
+        totalRuns: manyRuns.length,
+        runs: manyRuns
+      }
+    }
+  })
+
+  const panel = await mount(panelModule, { host })
+  await panel.settled()
+  assert.deepEqual(panel.errors, [])
+  assert.deepEqual(panel.warnings, [])
+
+  // Page 1 shows only the 10 most recent runs (#25 down to #16)
+  assert.ok(panel.find({ text: /Hiển thị 1–10 \/ 25 phiên gần nhất/ }))
+  assert.ok(panel.find({ text: 'Trang 1 / 3' }))
+  assert.ok(panel.find({ text: 'Session #25' }))
+  assert.ok(panel.find({ text: 'Session #16' }))
+  assert.equal(panel.find({ text: 'Session #15' }), null)
+  assert.equal(panel.find({ type: 'Button', text: 'Trang trước' })?.disabled, true)
+  assert.equal(panel.find({ type: 'Button', text: 'Trang sau' })?.disabled, false)
+
+  // Page 2 shows #15 down to #06
+  await panel.press({ type: 'Button', text: 'Trang sau' })
+  assert.ok(panel.find({ text: /Hiển thị 11–20 \/ 25 phiên gần nhất/ }))
+  assert.ok(panel.find({ text: 'Trang 2 / 3' }))
+  assert.ok(panel.find({ text: 'Session #15' }))
+  assert.ok(panel.find({ text: 'Session #06' }))
+  assert.equal(panel.find({ text: 'Session #25' }), null)
+
+  // Page 3 shows remaining 5 runs (#05 down to #01)
+  await panel.press({ type: 'Button', text: 'Trang sau' })
+  assert.ok(panel.find({ text: /Hiển thị 21–25 \/ 25 phiên gần nhất/ }))
+  assert.ok(panel.find({ text: 'Trang 3 / 3' }))
+  assert.ok(panel.find({ text: 'Session #05' }))
+  assert.ok(panel.find({ text: 'Session #01' }))
+  assert.equal(panel.find({ type: 'Button', text: 'Trang sau' })?.disabled, true)
+
+  // Changing any filter resets pagination back to Page 1
+  await panel.select({ type: 'Select', label: 'Lọc theo Dự án' }, 'RepoAlpha')
+  assert.ok(panel.find({ text: 'Trang 1 / 2' }))
+  assert.ok(panel.find({ text: 'Session #25' }))
 
   await panel.unmount()
 })
 
-test('panel renders 3D DeepEval dimensions, redFlags, Anti-Tamper, Hard Ceiling, same-family warning, and legacy DeepEval data', async () => {
-  const { taskMode: _omitMode, buildSignal: _omitBuild, ...legacyBase } = SAMPLE_SNAPSHOT.runs[0]
+test('panel filters by Project, Agent, AI Judge status, Hide Empty (0 diff), and performs safe 2-step cleanup', async () => {
+  let deletedIds: string[] | null = null
+  let clearedAll = false
+
+  const runs: EvaluatedRun[] = [
+    {
+      ...BASE_RUN,
+      id: 'r_judged_code',
+      workspaceName: 'RepoA',
+      agent: 'claude',
+      title: 'Judged code run',
+      diffFiles: 2,
+      diffInsertions: 30,
+      diffDeletions: 5,
+      finishedAt: 300_000,
+      deepEval: {
+        score01: 0.9,
+        stars: 4.7,
+        reason: 'Tốt',
+        metric: 'CLI Judge 3D (codex)',
+        evaluatedAt: 300_000,
+        judgeCli: 'codex',
+        judgeProvider: 'codex',
+        crossFamily: true
+      }
+    },
+    {
+      ...BASE_RUN,
+      id: 'r_unjudged_empty',
+      workspaceName: 'RepoA',
+      agent: 'codex',
+      title: 'Empty 0-diff run',
+      diffFiles: 0,
+      diffInsertions: 0,
+      diffDeletions: 0,
+      finishedAt: 200_000
+    },
+    {
+      ...BASE_RUN,
+      id: 'r_unjudged_code',
+      workspaceName: 'RepoB',
+      agent: 'codex',
+      title: 'Unjudged RepoB run',
+      diffFiles: 1,
+      diffInsertions: 12,
+      diffDeletions: 2,
+      finishedAt: 100_000
+    }
+  ]
+
+  const snap: EvalSnapshot = {
+    ...SAMPLE_SNAPSHOT,
+    totalRuns: runs.length,
+    runs
+  }
+
+  const host = mockHost({
+    requests: {
+      'eval.getSnapshot': snap,
+      'eval.deleteRuns': ({ runIds }) => {
+        deletedIds = runIds
+        const remaining = runs.filter((r) => !runIds.includes(r.id))
+        return { ...snap, totalRuns: remaining.length, runs: remaining }
+      },
+      'eval.clearAll': () => {
+        clearedAll = true
+        return { ...snap, totalRuns: 0, runs: [] }
+      }
+    }
+  })
+
+  const panel = await mount(panelModule, { host })
+  await panel.settled()
+  assert.deepEqual(panel.errors, [])
+
+  // Filter by AI Judge status: Judged only
+  await panel.select({ type: 'Select', label: 'Trạng thái AI Judge' }, 'judged')
+  assert.ok(panel.find({ text: 'Judged code run' }))
+  assert.equal(panel.find({ text: 'Empty 0-diff run' }), null)
+  assert.equal(panel.find({ text: 'Unjudged RepoB run' }), null)
+
+  // Filter by AI Judge status: Unjudged only
+  await panel.select({ type: 'Select', label: 'Trạng thái AI Judge' }, 'unjudged')
+  assert.equal(panel.find({ text: 'Judged code run' }), null)
+  assert.ok(panel.find({ text: 'Empty 0-diff run' }))
+  assert.ok(panel.find({ text: 'Unjudged RepoB run' }))
+
+  // Toggle "Ẩn phiên rỗng (0 diff)" hides the 0-diff run
+  await panel.toggle({ type: 'Switch', label: 'Ẩn phiên rỗng (0 diff)' })
+  assert.equal(panel.find({ text: 'Empty 0-diff run' }), null)
+  assert.ok(panel.find({ text: 'Unjudged RepoB run' }))
+  assert.ok(panel.find({ text: /đã ẩn 1 phiên rỗng/ }))
+
+  // Reset filters restores all 3 runs
+  await panel.press({ type: 'Button', text: 'Đặt lại bộ lọc' })
+  assert.ok(panel.find({ text: 'Judged code run' }))
+  assert.ok(panel.find({ text: 'Empty 0-diff run' }))
+  assert.ok(panel.find({ text: 'Unjudged RepoB run' }))
+
+  // Safe 2-step cleanup: clicking "Dọn phiên" opens confirmation without deleting immediately
+  await panel.press({ type: 'Button', text: 'Dọn phiên' })
+  assert.equal(deletedIds, null)
+  assert.ok(panel.find({ text: /Dọn bớt phiên cũ \/ phiên rỗng/ }))
+  assert.ok(panel.find({ type: 'Button', text: 'Xác nhận xóa (1)' }))
+
+  // Cancel closes confirmation without deleting
+  await panel.press({ type: 'Button', text: 'Hủy' })
+  assert.equal(deletedIds, null)
+  assert.equal(panel.find({ text: /Dọn bớt phiên cũ \/ phiên rỗng/ }), null)
+
+  // Confirm deleting empty (0 diff) runs sends eval.deleteRuns with exact ID
+  await panel.press({ type: 'Button', text: 'Dọn phiên' })
+  await panel.press({ type: 'Button', text: 'Xác nhận xóa (1)' })
+  assert.deepEqual(deletedIds, ['r_unjudged_empty'])
+  assert.equal(panel.find({ text: 'Empty 0-diff run' }), null)
+
+  // Selecting "all" cleanup mode and confirming calls eval.clearAll
+  await panel.press({ type: 'Button', text: 'Dọn phiên' })
+  await panel.select({ type: 'Select', label: 'Phạm vi dọn phiên' }, 'all')
+  await panel.press({ type: 'Button', text: 'Xác nhận xóa (2)' })
+  assert.equal(clearedAll, true)
+
+  await panel.unmount()
+})
+
+test('panel keeps 3D DeepEval details collapsed by default and renders dimensions, redFlags, Anti-Tamper, Hard Ceiling, and legacy data when expanded', async () => {
+  const { taskMode: _omitMode, buildSignal: _omitBuild, ...legacyBase } = BASE_RUN
   const richSnapshot: EvalSnapshot = {
     ...SAMPLE_SNAPSHOT,
     runs: [
       {
-        ...SAMPLE_SNAPSHOT.runs[0],
+        ...BASE_RUN,
         id: 'r_3d',
         title: 'Audit 3D DeepEval run',
         finalScore: 2.0,
         autoScore: 2.0,
+        finishedAt: 200_000,
         antiTamperFlags: [
           {
             code: 'test_skipped',
@@ -237,6 +439,7 @@ test('panel renders 3D DeepEval dimensions, redFlags, Anti-Tamper, Hard Ceiling,
         ...legacyBase,
         id: 'r_legacy',
         title: 'Legacy DeepEval run',
+        finishedAt: 100_000,
         deepEval: {
           score01: 0.8,
           stars: 4.2,
@@ -260,14 +463,26 @@ test('panel renders 3D DeepEval dimensions, redFlags, Anti-Tamper, Hard Ceiling,
   await panel.settled()
   assert.deepEqual(panel.errors, [])
 
-  await panel.select({ type: 'Tabs' }, 'sessions')
+  // Compact card badges remain visible, while verbose reasons/dimensions stay collapsed
   assert.ok(panel.find({ text: 'Anti-Tamper (1)' }))
   assert.ok(panel.find({ text: 'Trần 2.0★' }))
+  assert.equal(panel.find({ text: /Hoàn thành: 85%/ }), null)
+  assert.equal(panel.find({ text: /Dữ liệu DeepEval cũ vẫn hiển thị bình thường/ }), null)
+
+  // Expanding each run reveals its 3D DeepEval dimensions / legacy notes cleanly
+  const detailCollapsibles = panel.findAll({
+    type: 'Collapsible',
+    label: 'Chi tiết chấm điểm, nhận xét AI & Chỉnh sửa'
+  })
+  assert.equal(detailCollapsibles.length, 2)
+  await panel.toggle(detailCollapsibles[0])
   assert.ok(panel.find({ text: /Hoàn thành: 85%/ }))
   assert.ok(panel.find({ text: /Trung thực: 25%/ }))
   assert.ok(panel.find({ text: /Diff Hygiene: 40%/ }))
   assert.ok(panel.find({ text: /Tuyên bố test pass nhưng không có log chạy test/ }))
   assert.ok(panel.find({ text: /Fallback 1 CLI \(cùng họ\)/ }))
+
+  await panel.toggle(detailCollapsibles[1])
   assert.ok(panel.find({ text: /Dữ liệu DeepEval cũ vẫn hiển thị bình thường/ }))
 
   await panel.unmount()
@@ -286,7 +501,7 @@ test('panel renders P2 trajectory/tier2 breakdown and P3 feedback reason tags + 
     },
     runs: [
       {
-        ...SAMPLE_SNAPSHOT.runs[0],
+        ...BASE_RUN,
         id: 'r_p23',
         title: 'Debug trajectory & calibration',
         userVote: 'down',
@@ -347,7 +562,6 @@ test('panel renders P2 trajectory/tier2 breakdown and P3 feedback reason tags + 
   await panel.settled()
   assert.deepEqual(panel.errors, [])
 
-  await panel.select({ type: 'Tabs' }, 'sessions')
   assert.ok(panel.find({ text: 'Sửa sau verify' }))
   assert.ok(panel.find({ text: 'Lặp lỗi (2)' }))
 
@@ -360,13 +574,16 @@ test('panel renders P2 trajectory/tier2 breakdown and P3 feedback reason tags + 
   })
 
   // Open details to verify real Tier-2 + Tier-3 breakdown & Trajectory metrics
-  await panel.toggle({ type: 'Collapsible', label: 'Xem lý do chấm điểm & Chỉnh sửa' })
+  await panel.toggle({
+    type: 'Collapsible',
+    label: 'Chi tiết chấm điểm, nhận xét AI & Chỉnh sửa'
+  })
   assert.ok(panel.find({ text: /4\.1★.*KQ 32\/40/ }))
   assert.ok(panel.find({ text: /3\/5 tool OK/ }))
   assert.ok(panel.find({ text: /0\.75x mốc 40k/ }))
 
-  // Open AI Judge CLI settings to verify Judge-User Alignment display & zero API-key UI
-  await panel.toggle({ type: 'Collapsible', label: /AI Judge CLI: Sẵn sàng/ })
+  // Open AI Judge CLI settings in Block 1 to verify Judge-User Alignment display & zero API-key UI
+  await panel.toggle({ type: 'Collapsible', label: /Cấu hình AI Judge CLI: Sẵn sàng/ })
   assert.ok(panel.find({ text: /83% khớp.*MAE 0\.45★/ }))
   assert.equal(panel.find({ type: 'Input', label: /API Key/i }), null)
   assert.equal(panel.find({ text: /pip install deepeval/i }), null)
@@ -411,8 +628,10 @@ test('panel displays CLI Judge probe badges, single-CLI fallback notice, 0-CLI e
   await panel.settled()
   assert.deepEqual(panel.errors, [])
 
-  await panel.select({ type: 'Tabs' }, 'sessions')
-  await panel.toggle({ type: 'Collapsible', label: /AI Judge CLI: Sẵn sàng \(claude · Fallback 1 CLI\)/ })
+  await panel.toggle({
+    type: 'Collapsible',
+    label: /Cấu hình AI Judge CLI: Sẵn sàng \(claude · Fallback 1 CLI\)/
+  })
   assert.ok(panel.find({ text: /claude: Sẵn sàng \(2\.1\.358\)/ }))
   assert.ok(panel.find({ text: /agy: Chưa cài/ }))
   assert.ok(panel.find({ text: /Chế độ 1 CLI duy nhất/ }))
@@ -425,7 +644,7 @@ test('panel displays CLI Judge probe badges, single-CLI fallback notice, 0-CLI e
   assert.equal(refreshed, true)
   await panel.unmount()
 
-  // Zero-CLI state shows danger Callout and disables "Chấm AI Judge" button
+  // Zero-CLI state auto-opens config Callout and disables "Chấm tất cả AI Judge" button
   const zeroCliSnapshot: EvalSnapshot = {
     ...SAMPLE_SNAPSHOT,
     deepEvalStatus: {
@@ -444,7 +663,6 @@ test('panel displays CLI Judge probe badges, single-CLI fallback notice, 0-CLI e
     host: mockHost({ requests: { 'eval.getSnapshot': zeroCliSnapshot } })
   })
   await zeroPanel.settled()
-  await zeroPanel.select({ type: 'Tabs' }, 'sessions')
   assert.ok(zeroPanel.find({ text: /Chưa tìm thấy CLI Judge nào trên máy/ }))
   const disabledBatchBtn = zeroPanel.find({ type: 'Button', text: /Chấm tất cả AI Judge \(1\)/ })
   assert.ok(disabledBatchBtn)
@@ -456,34 +674,36 @@ test('panel Batch AI Judge button tracks unevaluated count by filter, shows real
   let batchRequestFilter: unknown = null
   let cancelCalled = false
 
-  const baseRun = SAMPLE_SNAPSHOT.runs[0]
   const batchSnapshot: EvalSnapshot = {
     ...SAMPLE_SNAPSHOT,
     totalRuns: 3,
     runs: [
       {
-        ...baseRun,
+        ...BASE_RUN,
         id: 'r_pending_1',
         workspaceName: 'RepoA',
         agent: 'claude',
         title: 'Pending Claude bugfix',
-        taskType: 'bugfix'
+        taskType: 'bugfix',
+        finishedAt: 300_000
       },
       {
-        ...baseRun,
+        ...BASE_RUN,
         id: 'r_pending_2',
         workspaceName: 'RepoB',
         agent: 'codex',
         title: 'Pending Codex feature',
-        taskType: 'feature'
+        taskType: 'feature',
+        finishedAt: 200_000
       },
       {
-        ...baseRun,
+        ...BASE_RUN,
         id: 'r_already_judged',
         workspaceName: 'RepoA',
         agent: 'claude',
         title: 'Already judged run',
         taskType: 'bugfix',
+        finishedAt: 100_000,
         deepEval: {
           score01: 0.9,
           stars: 4.6,
@@ -544,15 +764,13 @@ test('panel Batch AI Judge button tracks unevaluated count by filter, shows real
   await panel.settled()
   assert.deepEqual(panel.errors, [])
 
-  await panel.select({ type: 'Tabs' }, 'sessions')
-
-  // Shows 2 unevaluated runs (excluding 1 already-judged run) and is enabled
+  // Shows 2 unevaluated runs in Block 1 immediately
   const allPendingBtn = panel.find({ type: 'Button', text: 'Chấm tất cả AI Judge (2)' })
   assert.ok(allPendingBtn)
   assert.equal(allPendingBtn?.disabled, false)
 
   // Filtering by Project = RepoA updates count to 1 and passes filter on click
-  await panel.select({ type: 'Select', label: 'Lọc theo Project' }, 'RepoA')
+  await panel.select({ type: 'Select', label: 'Lọc theo Dự án' }, 'RepoA')
   const filteredBtn = panel.find({ type: 'Button', text: 'Chấm tất cả AI Judge (1)' })
   assert.ok(filteredBtn)
   assert.equal(filteredBtn?.disabled, false)
