@@ -446,5 +446,178 @@ test('panel displays CLI Judge probe badges, single-CLI fallback notice, 0-CLI e
   await zeroPanel.settled()
   await zeroPanel.select({ type: 'Tabs' }, 'sessions')
   assert.ok(zeroPanel.find({ text: /Chưa tìm thấy CLI Judge nào trên máy/ }))
+  const disabledBatchBtn = zeroPanel.find({ type: 'Button', text: /Chấm tất cả AI Judge \(1\)/ })
+  assert.ok(disabledBatchBtn)
+  assert.equal(disabledBatchBtn?.disabled, true)
   await zeroPanel.unmount()
+})
+
+test('panel Batch AI Judge button tracks unevaluated count by filter, shows realtime progress, supports cancel, and renders partial error summary', async () => {
+  let batchRequestFilter: unknown = null
+  let cancelCalled = false
+
+  const baseRun = SAMPLE_SNAPSHOT.runs[0]
+  const batchSnapshot: EvalSnapshot = {
+    ...SAMPLE_SNAPSHOT,
+    totalRuns: 3,
+    runs: [
+      {
+        ...baseRun,
+        id: 'r_pending_1',
+        workspaceName: 'RepoA',
+        agent: 'claude',
+        title: 'Pending Claude bugfix',
+        taskType: 'bugfix'
+      },
+      {
+        ...baseRun,
+        id: 'r_pending_2',
+        workspaceName: 'RepoB',
+        agent: 'codex',
+        title: 'Pending Codex feature',
+        taskType: 'feature'
+      },
+      {
+        ...baseRun,
+        id: 'r_already_judged',
+        workspaceName: 'RepoA',
+        agent: 'claude',
+        title: 'Already judged run',
+        taskType: 'bugfix',
+        deepEval: {
+          score01: 0.9,
+          stars: 4.6,
+          reason: 'Đã chấm',
+          metric: 'CLI Judge 3D (codex)',
+          evaluatedAt: 1700000000000,
+          judgeCli: 'codex',
+          judgeProvider: 'codex',
+          crossFamily: true
+        }
+      }
+    ]
+  }
+
+  const runningSnapshot: EvalSnapshot = {
+    ...batchSnapshot,
+    lastNotice: 'Đang chấm AI Judge 1/1: "Pending Claude bugfix"...',
+    batchDeepEval: {
+      running: true,
+      cancelRequested: false,
+      status: 'running',
+      total: 1,
+      processed: 0,
+      succeeded: 0,
+      failed: 0,
+      skipped: 1,
+      currentRunId: 'r_pending_1',
+      currentTitle: 'Pending Claude bugfix',
+      message: 'Đang chấm AI Judge 1/1: "Pending Claude bugfix"...',
+      errors: [],
+      startedAt: 1700000000000,
+      finishedAt: null
+    }
+  }
+
+  const host = mockHost({
+    requests: {
+      'eval.getSnapshot': batchSnapshot,
+      'eval.runBatchDeepEval': (input) => {
+        batchRequestFilter = input ?? {}
+        return runningSnapshot
+      },
+      'eval.cancelBatchDeepEval': () => {
+        cancelCalled = true
+        return {
+          ...runningSnapshot,
+          batchDeepEval: {
+            ...runningSnapshot.batchDeepEval!,
+            cancelRequested: true,
+            message: 'Đang dừng chấm AI Judge sau phiên hiện tại (1/1)...'
+          }
+        }
+      }
+    }
+  })
+
+  const panel = await mount(panelModule, { host })
+  await panel.settled()
+  assert.deepEqual(panel.errors, [])
+
+  await panel.select({ type: 'Tabs' }, 'sessions')
+
+  // Shows 2 unevaluated runs (excluding 1 already-judged run) and is enabled
+  const allPendingBtn = panel.find({ type: 'Button', text: 'Chấm tất cả AI Judge (2)' })
+  assert.ok(allPendingBtn)
+  assert.equal(allPendingBtn?.disabled, false)
+
+  // Filtering by Project = RepoA updates count to 1 and passes filter on click
+  await panel.select({ type: 'Select', label: 'Lọc theo Project' }, 'RepoA')
+  const filteredBtn = panel.find({ type: 'Button', text: 'Chấm tất cả AI Judge (1)' })
+  assert.ok(filteredBtn)
+  assert.equal(filteredBtn?.disabled, false)
+
+  await panel.press(filteredBtn!)
+  assert.deepEqual(batchRequestFilter, { workspaceName: 'RepoA' })
+
+  // While running: progress callout appears, batch button & single-run button are disabled, cancel button works
+  assert.ok(panel.find({ text: /Đang chấm AI Judge hàng loạt \(0\/1\)/ }))
+  assert.ok(panel.find({ text: /Đang chấm AI Judge 1\/1/ }))
+  const runningBatchBtn = panel.find({ type: 'Button', text: /Đang chấm AI Judge \(0\/1\)/ })
+  assert.ok(runningBatchBtn)
+  assert.equal(runningBatchBtn?.disabled, true)
+  const singleJudgeBtns = panel.findAll({ type: 'Button', text: 'Chấm AI Judge' })
+  assert.ok(singleJudgeBtns.length > 0 && singleJudgeBtns.every((b) => b.disabled))
+
+  await panel.press({ type: 'Button', text: 'Dừng chấm' })
+  assert.equal(cancelCalled, true)
+  const stoppingBtn = panel.find({ type: 'Button', text: 'Đang dừng...' })
+  assert.ok(stoppingBtn)
+  assert.equal(stoppingBtn?.disabled, true)
+
+  // Realtime completion snapshot with partial failure shows error summary & disables button when 0 pending
+  await panel.post('eval.snapshot', {
+    ...batchSnapshot,
+    runs: batchSnapshot.runs.map((r) => ({
+      ...r,
+      deepEval: r.deepEval ?? {
+        score01: 0.85,
+        stars: 4.4,
+        reason: 'OK',
+        metric: 'CLI Judge 3D (claude)',
+        evaluatedAt: 1700000100000
+      }
+    })),
+    lastNotice: 'Hoàn tất chấm AI Judge hàng loạt: đã chấm 1/2, bỏ qua 1, lỗi 1.',
+    batchDeepEval: {
+      running: false,
+      cancelRequested: false,
+      status: 'completed',
+      total: 2,
+      processed: 2,
+      succeeded: 1,
+      failed: 1,
+      skipped: 1,
+      currentRunId: null,
+      currentTitle: null,
+      message: 'Hoàn tất chấm AI Judge hàng loạt: đã chấm 1/2, bỏ qua 1, lỗi 1.',
+      errors: [
+        {
+          runId: 'r_pending_2',
+          title: 'Pending Codex feature',
+          message: 'Codex CLI timeout'
+        }
+      ],
+      startedAt: 1700000000000,
+      finishedAt: 1700000100000
+    }
+  })
+
+  assert.ok(panel.find({ text: /Chấm AI Judge hàng loạt hoàn tất \(1 lỗi\)/ }))
+  assert.ok(panel.find({ text: /Pending Codex feature: Codex CLI timeout/ }))
+  const zeroPendingBtn = panel.find({ type: 'Button', text: 'Chấm tất cả AI Judge (0)' })
+  assert.ok(zeroPendingBtn)
+  assert.equal(zeroPendingBtn?.disabled, true)
+
+  await panel.unmount()
 })

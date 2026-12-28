@@ -34,7 +34,13 @@ import {
   parseGitPorcelain,
   parseGitShortStat
 } from './git'
-import type { CalibrationCase, DeepEvalResult, EvaluatedRun } from './protocol'
+import {
+  selectRunsForBatchDeepEval,
+  type CalibrationCase,
+  type DeepEvalResult,
+  type EvalSnapshot,
+  type EvaluatedRun
+} from './protocol'
 import {
   applyUserVote,
   buildEvalSnapshot,
@@ -2206,4 +2212,352 @@ test('CLI Judge parser & prompt/schema builder parse agy, claude, and codex JSON
   assert.equal(codexFromJsonl.score01, 0.75)
   assert.equal(codexFromJsonl.stars, 4.0)
   assert.equal(codexFromJsonl.dimensions.diffHygiene, null)
+})
+
+test('Batch AI Judge: filters unevaluated valid runs, prioritizes richer evidence, runs sequentially with partial failure + realtime progress, enforces lock, and supports cancel', async () => {
+  const makeRun = (overrides: Partial<EvaluatedRun> & { id: string; title: string }): EvaluatedRun => ({
+    sessionId: null,
+    terminalId: null,
+    agent: 'codex',
+    workspaceId: 'ws_1',
+    workspaceName: 'RepoA',
+    taskType: 'bugfix',
+    taskMode: 'code',
+    skillsUsed: [],
+    outcome: 'success',
+    firstPass: true,
+    reworkCount: 0,
+    blockedCount: 0,
+    toolCallCount: 3,
+    loopCount: 0,
+    durationMs: 45_000,
+    totalTokens: 12_000,
+    diffFiles: 1,
+    diffInsertions: 10,
+    diffDeletions: 2,
+    testSignal: 'pass',
+    buildSignal: 'pass',
+    autoScore: 4.5,
+    finalScore: 4.5,
+    confidence: 'verified',
+    userVote: null,
+    reasons: [],
+    startedAt: 1_000,
+    finishedAt: 10_000,
+    ...overrides
+  })
+
+  const alreadyJudged = makeRun({
+    id: 'run_done',
+    title: 'Already audited run',
+    finishedAt: 50_000,
+    deepEval: {
+      score01: 0.85,
+      stars: 4.4,
+      reason: 'Đã chấm trước đó',
+      metric: 'CLI Judge 3D (claude)',
+      evaluatedAt: 51_000,
+      judgeCli: 'claude',
+      judgeProvider: 'claude',
+      crossFamily: true
+    }
+  })
+  const invalidEmpty = makeRun({
+    id: 'run_invalid',
+    title: 'Agent Task',
+    sessionId: null,
+    diffFiles: 0,
+    diffInsertions: 0,
+    diffDeletions: 0,
+    finishedAt: 45_000
+  })
+  const richPending = makeRun({
+    id: 'run_rich',
+    title: 'Fix auth token refresh',
+    fullPrompt: 'Fix token refresh race condition',
+    diffPatchExcerpt: 'diff --git a/src/auth.ts b/src/auth.ts\n+guard()',
+    commandLogs: '10 passed',
+    finishedAt: 20_000
+  })
+  const sessionPendingFail = makeRun({
+    id: 'run_fail',
+    title: 'Refactor worker cache',
+    sessionId: 'sess_fail',
+    diffFiles: 0,
+    finishedAt: 30_000
+  })
+  const titleOnlyPending = makeRun({
+    id: 'run_title_only',
+    title: 'Explain OAuth PKCE flow',
+    taskType: 'review',
+    taskMode: 'qa',
+    diffFiles: 0,
+    finishedAt: 40_000
+  })
+  const otherProjectRun = makeRun({
+    id: 'run_other_proj',
+    workspaceName: 'RepoB',
+    agent: 'claude',
+    title: 'Add dark mode toggle',
+    taskType: 'ui',
+    finishedAt: 60_000
+  })
+
+  // 1. Pure selection helper: skips already-judged & invalid, prioritizes richer evidence, and respects filters
+  const repoASelection = selectRunsForBatchDeepEval(
+    [alreadyJudged, invalidEmpty, richPending, sessionPendingFail, titleOnlyPending, otherProjectRun],
+    { workspaceName: 'RepoA' }
+  )
+  assert.equal(repoASelection.totalInScope, 5)
+  assert.equal(repoASelection.skippedAlreadyJudged, 1)
+  assert.equal(repoASelection.skippedInvalid, 1)
+  assert.deepEqual(
+    repoASelection.eligible.map((r) => r.id),
+    ['run_rich', 'run_fail', 'run_title_only']
+  )
+
+  const waitForBatchSettled = async (
+    worker: Awaited<ReturnType<typeof mountWorker>>,
+    timeoutMs = 3_000
+  ): Promise<EvalSnapshot> => {
+    const start = Date.now()
+    while (Date.now() - start < timeoutMs) {
+      const snap = await worker.request('eval.getSnapshot')
+      if (!snap.batchDeepEval?.running) return snap
+      await new Promise((r) => setTimeout(r, 10))
+    }
+    throw new Error('Timed out waiting for batch AI Judge to settle')
+  }
+
+  // 2. Sequential execution + partial failure + realtime storage & eval.snapshot progress + lock guard
+  let inFlight = 0
+  let maxInFlight = 0
+  const executedOrder: string[] = []
+  let releaseFirstRun!: () => void
+  const firstRunStarted = new Promise<void>((resolve) => {
+    releaseFirstRun = resolve
+  })
+  let unblockFirstRun!: () => void
+  const firstRunGate = new Promise<void>((resolve) => {
+    unblockFirstRun = resolve
+  })
+
+  const host = mockHost({
+    storage: {
+      'eval.runs.v1': [
+        alreadyJudged,
+        invalidEmpty,
+        richPending,
+        sessionPendingFail,
+        titleOnlyPending,
+        otherProjectRun
+      ]
+    }
+  })
+
+  const worker = await mountWorker(
+    {
+      default: createWorker({
+        detectCliJudges: async () => ({
+          availableClis: ['claude', 'codex'],
+          cliStatuses: [
+            { cli: 'agy', available: false, version: null },
+            { cli: 'claude', available: true, version: '2.1.358' },
+            { cli: 'codex', available: true, version: '0.180.0' }
+          ]
+        }),
+        runCliJudge: async (params) => {
+          inFlight += 1
+          maxInFlight = Math.max(maxInFlight, inFlight)
+          executedOrder.push(`${params.run.id}:${params.cli}`)
+          try {
+            if (params.run.id === 'run_rich') {
+              releaseFirstRun()
+              await firstRunGate
+            }
+            if (params.run.id === 'run_fail') {
+              throw new Error('CLI timeout simulated')
+            }
+            return {
+              score01: 0.88,
+              stars: 4.5,
+              reason: `Đã chấm thành công ${params.run.id}`,
+              metric: `CLI Judge 3D (${params.cli})`,
+              evaluatedAt: 99_000,
+              judgeCli: params.cli,
+              judgeProvider: params.cli,
+              crossFamily: params.crossFamily,
+              singleCliFallback: params.singleCliFallback,
+              biasWarning: params.biasWarning ?? null
+            }
+          } finally {
+            inFlight -= 1
+          }
+        }
+      })
+    },
+    { host }
+  )
+
+  const initialBatchSnap = await worker.request('eval.runBatchDeepEval', { workspaceName: 'RepoA' })
+  assert.equal(initialBatchSnap.batchDeepEval?.running, true)
+  assert.equal(initialBatchSnap.batchDeepEval?.total, 3)
+  assert.equal(initialBatchSnap.batchDeepEval?.skipped, 2)
+  assert.ok(initialBatchSnap.lastNotice?.includes('Đang chấm AI Judge 1/3'))
+
+  await firstRunStarted
+
+  // Duplicate batch call and single deep eval call MUST be rejected while lock is held
+  await assert.rejects(
+    () => worker.request('eval.runBatchDeepEval', { workspaceName: 'RepoA' }),
+    /Đang chấm hàng loạt AI Judge/
+  )
+  await assert.rejects(
+    () => worker.request('eval.runDeepEval', { runId: 'run_other_proj' }),
+    /Đang chấm hàng loạt AI Judge/
+  )
+
+  unblockFirstRun()
+  const finalSnap = await waitForBatchSettled(worker)
+
+  // Strictly sequential (never concurrent), in priority order, with automatic CLI failover on run_fail
+  assert.equal(maxInFlight, 1)
+  assert.deepEqual(executedOrder, [
+    'run_rich:claude',
+    'run_fail:claude',
+    'run_fail:codex',
+    'run_title_only:claude'
+  ])
+
+  // Partial failure did not break the loop; completed runs persisted, other project untouched
+  assert.equal(finalSnap.batchDeepEval?.running, false)
+  assert.equal(finalSnap.batchDeepEval?.status, 'completed')
+  assert.equal(finalSnap.batchDeepEval?.total, 3)
+  assert.equal(finalSnap.batchDeepEval?.processed, 3)
+  assert.equal(finalSnap.batchDeepEval?.succeeded, 2)
+  assert.equal(finalSnap.batchDeepEval?.failed, 1)
+  assert.equal(finalSnap.batchDeepEval?.skipped, 2)
+  assert.equal(finalSnap.batchDeepEval?.errors.length, 1)
+  assert.equal(finalSnap.batchDeepEval?.errors[0].runId, 'run_fail')
+  assert.ok(finalSnap.lastNotice?.includes('đã chấm 2/3, bỏ qua 2, lỗi 1'))
+
+  assert.ok(finalSnap.runs.find((r) => r.id === 'run_rich')?.deepEval)
+  assert.equal(finalSnap.runs.find((r) => r.id === 'run_fail')?.deepEval, undefined)
+  assert.ok(finalSnap.runs.find((r) => r.id === 'run_title_only')?.deepEval)
+  assert.equal(finalSnap.runs.find((r) => r.id === 'run_other_proj')?.deepEval, undefined)
+
+  // Verify intermediate realtime progress snapshots were emitted via eval.snapshot
+  const batchSnapshots = worker.posts
+    .filter((p) => p.event === 'eval.snapshot')
+    .map((p) => p.payload as EvalSnapshot)
+    .filter((s) => Boolean(s.batchDeepEval))
+  assert.ok(batchSnapshots.some((s) => s.batchDeepEval?.running && s.batchDeepEval.processed === 1))
+  assert.ok(batchSnapshots.some((s) => s.batchDeepEval?.running && s.batchDeepEval.processed === 2))
+  assert.ok(batchSnapshots.some((s) => !s.batchDeepEval?.running && s.batchDeepEval?.status === 'completed'))
+
+  // Lock is released: calling batch again for RepoB works cleanly
+  await worker.request('eval.runBatchDeepEval', { workspaceName: 'RepoB' })
+  const repoBFinal = await waitForBatchSettled(worker)
+  assert.equal(repoBFinal.batchDeepEval?.succeeded, 1)
+  assert.ok(repoBFinal.runs.find((r) => r.id === 'run_other_proj')?.deepEval)
+
+  // Calling batch when everything in RepoB is already judged returns immediately with 0 queued & skipped=1
+  const emptySnap = await worker.request('eval.runBatchDeepEval', { workspaceName: 'RepoB' })
+  assert.equal(emptySnap.batchDeepEval?.running, false)
+  assert.equal(emptySnap.batchDeepEval?.total, 0)
+  assert.equal(emptySnap.batchDeepEval?.skipped, 1)
+  assert.ok(emptySnap.lastNotice?.includes('Không còn phiên nào cần chấm AI Judge'))
+
+  await worker.deactivate()
+
+  // 3. Cancellation stops cleanly after the in-flight run, preserves saved work, and releases lock
+  let cancelFirstStarted!: () => void
+  const cancelStartedPromise = new Promise<void>((resolve) => {
+    cancelFirstStarted = resolve
+  })
+  let cancelFirstUnblock!: () => void
+  const cancelGate = new Promise<void>((resolve) => {
+    cancelFirstUnblock = resolve
+  })
+  const cancelRuns: string[] = []
+  const cancelHost = mockHost({
+    storage: {
+      'eval.runs.v1': [
+        makeRun({ id: 'c1', title: 'Task C1', finishedAt: 30_000 }),
+        makeRun({ id: 'c2', title: 'Task C2', finishedAt: 20_000 }),
+        makeRun({ id: 'c3', title: 'Task C3', finishedAt: 10_000 })
+      ]
+    }
+  })
+  const cancelWorker = await mountWorker(
+    {
+      default: createWorker({
+        detectCliJudges: async () => ({
+          availableClis: ['claude'],
+          cliStatuses: [
+            { cli: 'agy', available: false, version: null },
+            { cli: 'claude', available: true, version: '2.1.358' },
+            { cli: 'codex', available: false, version: null }
+          ]
+        }),
+        runCliJudge: async (params) => {
+          cancelRuns.push(params.run.id)
+          if (params.run.id === 'c1') {
+            cancelFirstStarted()
+            await cancelGate
+          }
+          return {
+            score01: 0.8,
+            stars: 4.2,
+            reason: 'OK',
+            metric: 'CLI Judge 3D (claude)',
+            evaluatedAt: 100_000,
+            judgeCli: 'claude',
+            judgeProvider: 'claude'
+          }
+        }
+      })
+    },
+    { host: cancelHost }
+  )
+
+  await cancelWorker.request('eval.runBatchDeepEval')
+  await cancelStartedPromise
+  const cancellingSnap = await cancelWorker.request('eval.cancelBatchDeepEval')
+  assert.equal(cancellingSnap.batchDeepEval?.cancelRequested, true)
+  cancelFirstUnblock()
+
+  const cancelledSnap = await waitForBatchSettled(cancelWorker)
+  assert.deepEqual(cancelRuns, ['c1'])
+  assert.equal(cancelledSnap.batchDeepEval?.running, false)
+  assert.equal(cancelledSnap.batchDeepEval?.status, 'cancelled')
+  assert.equal(cancelledSnap.batchDeepEval?.succeeded, 1)
+  assert.equal(cancelledSnap.batchDeepEval?.processed, 1)
+  assert.ok(cancelledSnap.lastNotice?.includes('Đã dừng chấm AI Judge hàng loạt'))
+  assert.ok(cancelledSnap.runs.find((r) => r.id === 'c1')?.deepEval)
+  assert.equal(cancelledSnap.runs.find((r) => r.id === 'c2')?.deepEval, undefined)
+  await cancelWorker.deactivate()
+
+  // 4. Zero CLI error rejects cleanly and does NOT leak lock
+  const zeroHost = mockHost({
+    storage: { 'eval.runs.v1': [makeRun({ id: 'z1', title: 'Zero CLI run' })] }
+  })
+  const zeroWorker = await mountWorker(
+    {
+      default: createWorker({
+        detectCliJudges: async () => ({
+          availableClis: [],
+          cliStatuses: [
+            { cli: 'agy', available: false, version: null },
+            { cli: 'claude', available: false, version: null },
+            { cli: 'codex', available: false, version: null }
+          ]
+        })
+      })
+    },
+    { host: zeroHost }
+  )
+  await assert.rejects(() => zeroWorker.request('eval.runBatchDeepEval'), /Không tìm thấy CLI Judge nào/)
+  await assert.rejects(() => zeroWorker.request('eval.runBatchDeepEval'), /Không tìm thấy CLI Judge nào/)
+  await zeroWorker.deactivate()
 })

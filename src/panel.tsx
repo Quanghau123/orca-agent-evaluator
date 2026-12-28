@@ -34,6 +34,9 @@ import {
   JUDGE_MODE_LABELS,
   TASK_MODE_LABELS,
   TASK_TYPE_LABELS,
+  selectRunsForBatchDeepEval,
+  type BatchDeepEvalFilter,
+  type BatchDeepEvalState,
   type BuildSignal,
   type DeepEvalConfigStatus,
   type DeepEvalDimensionScore,
@@ -506,8 +509,8 @@ function renderMatrixTab(snap: EvalSnapshot) {
         <Callout tone="warning" title="Dữ liệu hiện tại chưa được kiểm chứng">
           <Text size="xs">
             Các phiên lịch sử chưa có kết quả chạy test hoặc chấm AI Judge nên điểm đang giữ ở mức
-            tạm 3.0★. Hãy chuyển sang tab Phiên chạy và bấm &quot;Chấm AI Judge&quot; hoặc &quot;Tốt
-            / Chưa ổn&quot; để có bảng xếp hạng chính xác.
+            tạm 3.0★. Hãy chuyển sang tab Phiên chạy và bấm &quot;Chấm tất cả AI Judge&quot; hoặc
+            &quot;Tốt / Chưa ổn&quot; để có bảng xếp hạng chính xác.
           </Text>
         </Callout>
       )}
@@ -771,7 +774,87 @@ function renderDeepEvalSettings(
   )
 }
 
-function renderRunCard(run: EvaluatedRun, busy: boolean, deepEvalReady: boolean) {
+function renderBatchProgressBanner(batch: BatchDeepEvalState | undefined, busy: boolean) {
+  if (!batch) return null
+
+  if (batch.running) {
+    const pct =
+      batch.total > 0 ? Math.min(100, Math.round((batch.processed / batch.total) * 100)) : 0
+    return (
+      <Callout
+        tone="accent"
+        title={`Đang chấm AI Judge hàng loạt (${batch.processed}/${batch.total})`}
+        icon="zap"
+      >
+        <Stack gap="xs">
+          <Progress label="Tiến độ chấm AI Judge" labelHidden value={pct} />
+          <Text size="xs">
+            {batch.message ??
+              `Đang chấm AI Judge ${Math.min(batch.processed + 1, batch.total)}/${batch.total}...`}
+          </Text>
+          <Row justify="between" align="center" gap="xs" wrap>
+            <Row gap="xs" wrap>
+              <Badge tone="success">{`Xong: ${batch.succeeded}`}</Badge>
+              <Badge tone={batch.failed > 0 ? 'danger' : 'neutral'}>{`Lỗi: ${batch.failed}`}</Badge>
+              <Badge tone="neutral">{`Bỏ qua: ${batch.skipped}`}</Badge>
+            </Row>
+            <Button
+              size="xs"
+              variant="outline"
+              tone="danger"
+              icon="stop"
+              disabled={busy || batch.cancelRequested}
+              onPress={() => {
+                void runAction(() => plugin.request('eval.cancelBatchDeepEval'))
+              }}
+            >
+              {batch.cancelRequested ? 'Đang dừng...' : 'Dừng chấm'}
+            </Button>
+          </Row>
+        </Stack>
+      </Callout>
+    )
+  }
+
+  if (
+    (batch.status === 'completed' || batch.status === 'cancelled') &&
+    batch.errors.length > 0
+  ) {
+    return (
+      <Callout
+        tone="warning"
+        title={
+          batch.status === 'cancelled'
+            ? `Đã dừng chấm AI Judge hàng loạt (${batch.failed} lỗi)`
+            : `Chấm AI Judge hàng loạt hoàn tất (${batch.failed} lỗi)`
+        }
+      >
+        <Stack gap="xs">
+          {batch.message && <Text size="xs">{batch.message}</Text>}
+          {batch.errors.slice(0, 3).map((item) => (
+            <Text key={item.runId} size="xs" tone="danger">
+              {`• ${item.title}: ${item.message}`}
+            </Text>
+          ))}
+          {batch.errors.length > 3 && (
+            <Text size="xs" muted>
+              {`... và ${batch.errors.length - 3} phiên lỗi khác.`}
+            </Text>
+          )}
+        </Stack>
+      </Callout>
+    )
+  }
+
+  return null
+}
+
+function renderRunCard(
+  run: EvaluatedRun,
+  busy: boolean,
+  deepEvalReady: boolean,
+  batchRunning: boolean
+) {
   const currentTags = run.userFeedback?.tags ?? []
   const toggleVote = (target: 'up' | 'down') => {
     const nextVote: UserVote = run.userVote === target ? null : target
@@ -828,14 +911,18 @@ function renderRunCard(run: EvaluatedRun, busy: boolean, deepEvalReady: boolean)
               size="xs"
               variant="outline"
               tone="accent"
-              disabled={busy || !deepEvalReady}
+              disabled={busy || batchRunning || !deepEvalReady}
               tooltip={
-                deepEvalReady
-                  ? 'Chấm sâu 3 trục bằng CLI cục bộ (agy / claude / codex) — tự chọn khác họ nếu có'
-                  : 'Cần cài ít nhất 1 CLI (agy, claude hoặc codex) trên máy để chấm'
+                !deepEvalReady
+                  ? 'Cần cài ít nhất 1 CLI (agy, claude hoặc codex) trên máy để chấm'
+                  : batchRunning
+                    ? 'Đang chấm hàng loạt AI Judge — vui lòng đợi hoặc bấm Dừng'
+                    : 'Chấm sâu 3 trục bằng CLI cục bộ (agy / claude / codex) — tự chọn khác họ nếu có'
               }
               onPress={() => {
-                void runAction(() => plugin.request('eval.runDeepEval', { runId: run.id }))
+                void runAction(() =>
+                  plugin.request('eval.runDeepEval', { runId: run.id }, { timeoutMs: 120_000 })
+                )
               }}
             >
               Chấm AI Judge
@@ -1057,10 +1144,21 @@ function renderSessionsTab(snap: EvalSnapshot, busy: boolean) {
   }
   const projectGroups = Array.from(groupedByProject.entries())
   const deepEvalReady = Boolean(snap.deepEvalStatus?.ready)
+  const batchRunning = Boolean(snap.batchDeepEval?.running)
+  const currentFilter: BatchDeepEvalFilter = {
+    ...(projectFilter !== 'all' ? { workspaceName: projectFilter } : {}),
+    ...(agentFilter !== 'all' ? { agent: agentFilter } : {}),
+    ...(taskFilter !== 'all' ? { taskType: taskFilter as TaskType } : {})
+  }
+  const hasActiveFilter =
+    projectFilter !== 'all' || agentFilter !== 'all' || taskFilter !== 'all'
+  const batchSelection = selectRunsForBatchDeepEval(snap.runs, currentFilter)
+  const pendingCount = batchSelection.eligible.length
+  const batchButtonDisabled = busy || batchRunning || !deepEvalReady || pendingCount === 0
 
   return (
     <Stack gap="sm">
-      {renderDeepEvalSettings(snap.deepEvalStatus, snap.alignment, busy)}
+      {renderDeepEvalSettings(snap.deepEvalStatus, snap.alignment, busy || batchRunning)}
 
       <Row gap="xs" wrap>
         <Select
@@ -1095,6 +1193,48 @@ function renderSessionsTab(snap: EvalSnapshot, busy: boolean) {
         />
       </Row>
 
+      <Box border radius="md" padding="sm" background="card">
+        <Row justify="between" align="center" gap="xs" wrap>
+          <Stack gap="none">
+            <Text size="xs" weight="semibold">
+              {pendingCount > 0
+                ? `${pendingCount} phiên chưa chấm AI Judge${hasActiveFilter ? ' (theo bộ lọc)' : ''}`
+                : filtered.length > 0
+                  ? 'Tất cả phiên hợp lệ đã có AI Judge'
+                  : 'Chưa có phiên nào cần chấm AI Judge'}
+            </Text>
+            {(batchSelection.skippedAlreadyJudged > 0 || batchSelection.skippedInvalid > 0) && (
+              <Text size="xs" muted>
+                {`Đã chấm: ${batchSelection.skippedAlreadyJudged} phiên${batchSelection.skippedInvalid > 0 ? ` · Bỏ qua thiếu dữ liệu: ${batchSelection.skippedInvalid}` : ''}`}
+              </Text>
+            )}
+          </Stack>
+          <Button
+            size="xs"
+            variant="solid"
+            tone="accent"
+            icon="zap"
+            disabled={batchButtonDisabled}
+            tooltip={
+              !deepEvalReady
+                ? 'Cần cài ít nhất 1 CLI (agy, claude hoặc codex) trên máy để chấm'
+                : batchRunning
+                  ? 'Đang chấm hàng loạt AI Judge...'
+                  : pendingCount === 0
+                    ? 'Không còn phiên chưa chấm AI Judge nào'
+                    : `Chấm tuần tự ${pendingCount} phiên chưa có AI Judge${hasActiveFilter ? ' theo bộ lọc hiện tại' : ''}`
+            }
+            onPress={() => {
+              void runAction(() => plugin.request('eval.runBatchDeepEval', currentFilter))
+            }}
+          >
+            {batchRunning
+              ? `Đang chấm AI Judge (${snap.batchDeepEval?.processed ?? 0}/${snap.batchDeepEval?.total ?? pendingCount})...`
+              : `Chấm tất cả AI Judge (${pendingCount})`}
+          </Button>
+        </Row>
+      </Box>
+
       {filtered.length === 0 ? (
         <EmptyState
           title="Chưa có phiên chạy nào khớp bộ lọc"
@@ -1113,7 +1253,7 @@ function renderSessionsTab(snap: EvalSnapshot, busy: boolean) {
                 defaultOpen={idx === 0 || projectFilter !== 'all'}
               >
                 <Stack gap="sm">
-                  {projectRuns.map((run) => renderRunCard(run, busy, deepEvalReady))}
+                  {projectRuns.map((run) => renderRunCard(run, busy, deepEvalReady, batchRunning))}
                 </Stack>
               </Collapsible>
             )
@@ -1265,6 +1405,7 @@ export default function AgentEvaluatorPanel() {
   const busy = read(busyAtom)
   const err = read(errorAtom)
   const activeTab = read(activeTabAtom)
+  const batchRunning = Boolean(snap?.batchDeepEval?.running)
 
   if (loading && !snap) {
     return (
@@ -1296,7 +1437,7 @@ export default function AgentEvaluatorPanel() {
               size="xs"
               variant="ghost"
               tone="danger"
-              disabled={busy}
+              disabled={busy || batchRunning}
               onPress={() => void runAction(() => plugin.request('eval.clearAll'))}
             >
               Xóa hết
@@ -1310,6 +1451,8 @@ export default function AgentEvaluatorPanel() {
           <Text size="sm">{err}</Text>
         </Callout>
       )}
+
+      {renderBatchProgressBanner(snap?.batchDeepEval, busy)}
 
       {snap?.lastNotice && (
         <Text size="xs" muted>
