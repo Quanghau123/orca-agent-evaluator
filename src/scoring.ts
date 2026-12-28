@@ -2,6 +2,7 @@ import { isValidSkillName } from './classifier'
 import { evaluateHardCeiling } from './gates'
 import {
   ALL_TASK_TYPES,
+  MAX_STORED_RUNS,
   TASK_TYPE_LABELS,
   type AdvisorRecommendation,
   type AgentMatrixRow,
@@ -803,7 +804,7 @@ export function buildEvalSnapshot(
     leadingAgent,
     topSkill,
     activeAgentsCount: byAgent.size,
-    runs: sortedRuns.slice(0, 100),
+    runs: sortedRuns.slice(0, MAX_STORED_RUNS),
     matrix,
     skills,
     recommendations,
