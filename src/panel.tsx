@@ -32,12 +32,15 @@ import {
   ALL_FEEDBACK_TAGS,
   ALL_TASK_TYPES,
   CLI_JUDGE_LABELS,
+  DEFAULT_BATCH_MAX_RUNS,
   FEEDBACK_TAG_LABELS,
   JUDGE_MODE_LABELS,
   TASK_MODE_LABELS,
   TASK_TYPE_LABELS,
+  isSuspectRunForTriage,
   selectRunsForBatchDeepEval,
   type BatchDeepEvalFilter,
+  type BatchDeepEvalMode,
   type BatchDeepEvalState,
   type BuildSignal,
   type DeepEvalConfigStatus,
@@ -69,6 +72,7 @@ const busyAtom = atom<boolean>(false)
 const errorAtom = atom<string | null>(null)
 
 const judgeModeAtom = atom<JudgeSelectionMode | null>(null)
+const batchTriageModeAtom = atom<BatchDeepEvalMode>('suspect')
 
 const analyticsOpenAtom = atom<boolean>(true)
 const analyticsTabAtom = atom<AnalyticsTab>('agents')
@@ -794,6 +798,7 @@ function renderOverviewSection(snap: EvalSnapshot, busy: boolean) {
   const agentFilter = read(agentFilterAtom)
   const taskFilter = read(taskFilterAtom)
   const hideEmptyRuns = read(hideEmptyRunsAtom)
+  const batchTriageMode = read(batchTriageModeAtom)
 
   const deepEvalReady = Boolean(snap.deepEvalStatus?.ready)
   const batchRunning = Boolean(snap.batchDeepEval?.running)
@@ -808,13 +813,45 @@ function renderOverviewSection(snap: EvalSnapshot, busy: boolean) {
 
   // Exclude 0-diff runs from batch queue when user opted to hide empty runs.
   const batchPool = hideEmptyRuns ? snap.runs.filter((r) => !isEmptyDiffRun(r)) : snap.runs
-  const batchSelection = selectRunsForBatchDeepEval(batchPool, baseBatchFilter)
-  const pendingCount = batchSelection.eligible.length
-  const batchButtonDisabled = busy || batchRunning || !deepEvalReady || pendingCount === 0
+  const suspectSelection = selectRunsForBatchDeepEval(batchPool, {
+    ...baseBatchFilter,
+    mode: 'suspect',
+    maxRuns: DEFAULT_BATCH_MAX_RUNS
+  })
+  const filteredSelection = selectRunsForBatchDeepEval(batchPool, {
+    ...baseBatchFilter,
+    mode: 'filtered',
+    maxRuns: DEFAULT_BATCH_MAX_RUNS
+  })
+  const activeSelection = batchTriageMode === 'suspect' ? suspectSelection : filteredSelection
+  const queuedCount = activeSelection.eligible.length
+  const batchButtonDisabled = busy || batchRunning || !deepEvalReady || queuedCount === 0
 
-  const requestFilter: BatchDeepEvalFilter = hideEmptyRuns
-    ? { ...baseBatchFilter, runIds: batchSelection.eligible.map((r) => r.id) }
-    : baseBatchFilter
+  const requestFilter: BatchDeepEvalFilter = {
+    ...baseBatchFilter,
+    mode: batchTriageMode,
+    maxRuns: DEFAULT_BATCH_MAX_RUNS,
+    ...(hideEmptyRuns ? { runIds: activeSelection.eligible.map((r) => r.id) } : {})
+  }
+
+  const batchButtonLabel = batchRunning
+    ? `Đang chấm AI Judge (${snap.batchDeepEval?.processed ?? 0}/${snap.batchDeepEval?.total ?? queuedCount})...`
+    : batchTriageMode === 'suspect'
+      ? `Chấm AI Judge ca nghi ngờ (${queuedCount})`
+      : `Chấm AI Judge theo bộ lọc (${queuedCount})`
+
+  const triageSummaryText =
+    snap.totalRuns === 0
+      ? 'Bấm Đồng bộ lịch sử để nạp các phiên chạy gần đây.'
+      : batchTriageMode === 'suspect'
+        ? suspectSelection.totalSuspects > 0
+          ? `Smart Triage: ${suspectSelection.totalSuspects} ca nghi ngờ${hasScopeFilter ? ' theo bộ lọc' : ''} · sẽ chấm ${queuedCount} phiên (giới hạn tối đa ${DEFAULT_BATCH_MAX_RUNS}/đợt).`
+          : filteredSelection.totalCandidates > 0
+            ? `Không có ca nghi ngờ nào (còn ${filteredSelection.totalCandidates} phiên thường chưa chấm — có thể chọn "Theo bộ lọc" tối đa ${DEFAULT_BATCH_MAX_RUNS} phiên).`
+            : `Tất cả phiên hợp lệ đã có AI Judge${suspectSelection.skippedAlreadyJudged > 0 ? ` (${suspectSelection.skippedAlreadyJudged} phiên)` : ''}.`
+        : filteredSelection.totalCandidates > 0
+          ? `Sẽ chấm ${queuedCount}/${filteredSelection.totalCandidates} phiên gần nhất chưa có AI Judge${hasScopeFilter ? ' theo bộ lọc' : ''} (giới hạn tối đa ${DEFAULT_BATCH_MAX_RUNS}/đợt).`
+          : `Tất cả phiên hợp lệ đã có AI Judge${filteredSelection.skippedAlreadyJudged > 0 ? ` (${filteredSelection.skippedAlreadyJudged} phiên)` : ''}.`
 
   return (
     <Box border radius="lg" padding="md" background="card">
@@ -861,7 +898,7 @@ function renderOverviewSection(snap: EvalSnapshot, busy: boolean) {
           <Callout tone="warning" title="Dữ liệu hiện tại chưa được kiểm chứng">
             <Text size="xs">
               Các phiên lịch sử chưa có log test hoặc chấm AI Judge nên điểm tạm giữ ở mức 3.0★.
-              Bấm &quot;Chấm tất cả AI Judge&quot; hoặc đánh giá từng phiên bên dưới để xếp hạng
+              Bấm &quot;Chấm AI Judge ca nghi ngờ&quot; hoặc đánh giá từng phiên bên dưới để xếp hạng
               chính xác.
             </Text>
           </Callout>
@@ -869,6 +906,22 @@ function renderOverviewSection(snap: EvalSnapshot, busy: boolean) {
 
         <Box border radius="md" padding="sm" background="muted">
           <Stack gap="xs">
+            <Select
+              label="Chế độ chấm AI Judge"
+              value={batchTriageMode}
+              disabled={busy || batchRunning}
+              options={[
+                {
+                  value: 'suspect',
+                  label: `Chấm ca nghi ngờ (tối đa ${DEFAULT_BATCH_MAX_RUNS} phiên · ${suspectSelection.totalSuspects} ca)`
+                },
+                {
+                  value: 'filtered',
+                  label: `Chấm theo bộ lọc (tối đa ${DEFAULT_BATCH_MAX_RUNS} phiên gần nhất · ${filteredSelection.totalCandidates} phiên)`
+                }
+              ]}
+              onChange={(v) => set(batchTriageModeAtom, v as BatchDeepEvalMode)}
+            />
             <Row justify="between" align="center" gap="xs" wrap>
               <Button
                 size="xs"
@@ -890,25 +943,21 @@ function renderOverviewSection(snap: EvalSnapshot, busy: boolean) {
                     ? 'Cần cài ít nhất 1 CLI (agy, claude hoặc codex) trên máy để chấm'
                     : batchRunning
                       ? 'Đang chấm hàng loạt AI Judge...'
-                      : pendingCount === 0
-                        ? 'Không còn phiên chưa chấm AI Judge nào'
-                        : `Chấm tuần tự ${pendingCount} phiên chưa có AI Judge${hasScopeFilter ? ' theo bộ lọc hiện tại' : ''}`
+                      : queuedCount === 0
+                        ? batchTriageMode === 'suspect'
+                          ? 'Không có ca nghi ngờ nào cần chấm AI Judge'
+                          : 'Không còn phiên chưa chấm AI Judge nào'
+                        : `Chấm tuần tự tối đa ${queuedCount} phiên (${batchTriageMode === 'suspect' ? 'ca nghi ngờ' : 'theo bộ lọc hiện tại'})`
                 }
                 onPress={() => {
                   void runAction(() => plugin.request('eval.runBatchDeepEval', requestFilter))
                 }}
               >
-                {batchRunning
-                  ? `Đang chấm AI Judge (${snap.batchDeepEval?.processed ?? 0}/${snap.batchDeepEval?.total ?? pendingCount})...`
-                  : `Chấm tất cả AI Judge (${pendingCount})`}
+                {batchButtonLabel}
               </Button>
             </Row>
             <Text size="xs" muted>
-              {pendingCount > 0
-                ? `${pendingCount} phiên chưa chấm AI Judge${hasScopeFilter ? ' (theo bộ lọc)' : ''}${batchSelection.skippedAlreadyJudged > 0 ? ` · Đã chấm: ${batchSelection.skippedAlreadyJudged}` : ''}`
-                : snap.totalRuns > 0
-                  ? `Tất cả phiên hợp lệ đã có AI Judge${batchSelection.skippedAlreadyJudged > 0 ? ` (${batchSelection.skippedAlreadyJudged} phiên)` : ''}.`
-                  : 'Bấm Đồng bộ lịch sử để nạp các phiên chạy gần đây.'}
+              {triageSummaryText}
             </Text>
             {snap.lastNotice && (
               <Text size="xs" muted>
@@ -1270,6 +1319,7 @@ function renderRunCard(
 
         <Row gap="xs" wrap>
           <Badge tone={conf.tone}>{conf.label}</Badge>
+          {!run.deepEval && isSuspectRunForTriage(run) && <Badge tone="warning">Cần soi</Badge>}
           <Badge tone={emptyDiff ? 'neutral' : 'accent'}>
             {emptyDiff ? '0 diff' : `+${run.diffInsertions}/-${run.diffDeletions}`}
           </Badge>

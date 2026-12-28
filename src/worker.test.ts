@@ -25,7 +25,7 @@ import {
   parseCliJudgeOutput,
   selectCliJudge
 } from './deepeval'
-import { detectAntiTamperSignals } from './gates'
+import { detectAntiTamperSignals, evaluateHardCeiling } from './gates'
 import {
   buildBoundedPatchExcerpt,
   computeDiffDeltaFromStats,
@@ -35,6 +35,10 @@ import {
   parseGitShortStat
 } from './git'
 import {
+  DEFAULT_BATCH_MAX_RUNS,
+  MAX_IPC_SNAPSHOT_BYTES,
+  MAX_STORED_RUNS,
+  isSuspectRunForTriage,
   selectRunsForBatchDeepEval,
   type CalibrationCase,
   type DeepEvalResult,
@@ -48,7 +52,12 @@ import {
   computeWorkspaceTokenMedians
 } from './scoring'
 import { analyzeTrajectory, classifyToolEvent, extractTrajectoryFromTranscript } from './trajectory'
-import { createWorker } from './worker'
+import {
+  applyRunRetention,
+  createWorker,
+  sanitizeSnapshotForIpc,
+  utf8JsonByteLength
+} from './worker'
 
 test('P0.1: classifier separates taskMode (code vs qa), improves taskType, and parses build/test signals', () => {
   // Existing code task types
@@ -304,8 +313,8 @@ test('P0.3: computeAutoScore & applyUserVote enforce Hard Ceilings uniformly acr
   assert.equal(tampered.score, 2.0)
   assert.equal(applyUserVote(tampered.score, 'up', tampered.ceilingApplied?.cap), 2.0)
 
-  // Live code run with diff=0 caps at 2.8★ even with DeepEval 4.8★
-  const zeroDiffCode = computeAutoScore({
+  // Non-failed diff=0 run with test pass & DeepEval 4.8★ is NOT falsely capped at 2.8★
+  const zeroDiffNonFailed = computeAutoScore({
     outcome: 'success',
     firstPass: true,
     reworkCount: 0,
@@ -326,7 +335,28 @@ test('P0.3: computeAutoScore & applyUserVote enforce Hard Ceilings uniformly acr
       evaluatedAt: 1000
     }
   })
-  assert.equal(zeroDiffCode.score, 2.8)
+  assert.ok(zeroDiffNonFailed.score >= 4.5)
+  assert.equal(zeroDiffNonFailed.ceilingApplied, null)
+
+  // Failed/reworked code run with diff=0 still caps at 2.8★
+  const zeroDiffFailedCode = computeAutoScore({
+    outcome: 'success',
+    firstPass: false,
+    reworkCount: 1,
+    blockedCount: 0,
+    loopCount: 0,
+    durationMs: 60_000,
+    totalTokens: 5_000,
+    diffFiles: 0,
+    diffInsertions: 0,
+    diffDeletions: 0,
+    testSignal: 'unknown',
+    buildSignal: 'unknown',
+    taskType: 'bugfix',
+    taskMode: 'code'
+  })
+  assert.equal(zeroDiffFailedCode.score, 2.8)
+  assert.equal(zeroDiffFailedCode.ceilingApplied?.cap, 2.8)
 
   // Same run in QA mode is NOT capped for diff=0 or missing test (real Tier-2 + Tier-3 combined)
   const qaDeepEval = computeAutoScore({
@@ -709,8 +739,13 @@ test('worker tracks hooks, fixes firstPass on failure, enforces hard ceilings, o
   assert.equal(snap.runs[0].buildSignal, 'pass')
   assert.equal(snap.runs[0].testSignal, 'pass')
   assert.equal(snap.runs[0].totalTokens, 12_000)
-  assert.ok(snap.runs[0].fullPrompt?.includes('Fix auth bug'))
-  assert.ok(snap.runs[0].commandLogs?.includes('Found 0 errors.'))
+  // Heavy raw prompt/logs stay in local storage, not embedded in IPC snapshot
+  const persistedRuns = host.data().storage['eval.runs.v1'] as EvaluatedRun[]
+  assert.ok(persistedRuns[0].fullPrompt?.includes('Fix auth bug'))
+  assert.ok(persistedRuns[0].commandLogs?.includes('Found 0 errors.'))
+  assert.equal(snap.runs[0].fullPrompt, undefined)
+  assert.equal(snap.runs[0].commandLogs, undefined)
+  assert.equal(snap.runs[0].hasPersistedEvidence, true)
   assert.deepEqual(snap.runs[0].skillsUsed.sort(), ['aiagent-test-crafting', 'code-unit-test'])
   const firstScore = snap.runs[0].finalScore
 
@@ -1182,11 +1217,11 @@ test('Empirical regression guards: Antigravity schema, Codex developer-skill fil
   ].join('\n')
   assert.deepEqual(extractSkillsFromTranscript(codexWithDevSkills), ['aiagent-test-crafting'])
 
-  // 3. Live hollow 0-diff code runs (2.8★) count toward agent leaderboard average (confidence='partial')
+  // 3. Reworked/incomplete 0-diff code runs (2.8★) count toward agent leaderboard average (confidence='partial')
   const hollow = computeAutoScore({
     outcome: 'success',
-    firstPass: true,
-    reworkCount: 0,
+    firstPass: false,
+    reworkCount: 1,
     blockedCount: 0,
     loopCount: 0,
     durationMs: 60_000,
@@ -2303,10 +2338,10 @@ test('Batch AI Judge: filters unevaluated valid runs, prioritizes richer evidenc
     finishedAt: 60_000
   })
 
-  // 1. Pure selection helper: skips already-judged & invalid, prioritizes richer evidence, and respects filters
+  // 1. Pure selection helper (filtered mode): skips already-judged & invalid, prioritizes richer evidence, and respects filters
   const repoASelection = selectRunsForBatchDeepEval(
     [alreadyJudged, invalidEmpty, richPending, sessionPendingFail, titleOnlyPending, otherProjectRun],
-    { workspaceName: 'RepoA' }
+    { workspaceName: 'RepoA', mode: 'filtered' }
   )
   assert.equal(repoASelection.totalInScope, 5)
   assert.equal(repoASelection.skippedAlreadyJudged, 1)
@@ -2399,17 +2434,20 @@ test('Batch AI Judge: filters unevaluated valid runs, prioritizes richer evidenc
     { host }
   )
 
-  const initialBatchSnap = await worker.request('eval.runBatchDeepEval', { workspaceName: 'RepoA' })
+  const initialBatchSnap = await worker.request('eval.runBatchDeepEval', {
+    workspaceName: 'RepoA',
+    mode: 'filtered'
+  })
   assert.equal(initialBatchSnap.batchDeepEval?.running, true)
   assert.equal(initialBatchSnap.batchDeepEval?.total, 3)
   assert.equal(initialBatchSnap.batchDeepEval?.skipped, 2)
-  assert.ok(initialBatchSnap.lastNotice?.includes('Đang chấm AI Judge 1/3'))
+  assert.ok(initialBatchSnap.lastNotice?.includes('Đang chấm AI Judge (theo bộ lọc) 1/3'))
 
   await firstRunStarted
 
   // Duplicate batch call and single deep eval call MUST be rejected while lock is held
   await assert.rejects(
-    () => worker.request('eval.runBatchDeepEval', { workspaceName: 'RepoA' }),
+    () => worker.request('eval.runBatchDeepEval', { workspaceName: 'RepoA', mode: 'filtered' }),
     /Đang chấm hàng loạt AI Judge/
   )
   await assert.rejects(
@@ -2456,13 +2494,16 @@ test('Batch AI Judge: filters unevaluated valid runs, prioritizes richer evidenc
   assert.ok(batchSnapshots.some((s) => !s.batchDeepEval?.running && s.batchDeepEval?.status === 'completed'))
 
   // Lock is released: calling batch again for RepoB works cleanly
-  await worker.request('eval.runBatchDeepEval', { workspaceName: 'RepoB' })
+  await worker.request('eval.runBatchDeepEval', { workspaceName: 'RepoB', mode: 'filtered' })
   const repoBFinal = await waitForBatchSettled(worker)
   assert.equal(repoBFinal.batchDeepEval?.succeeded, 1)
   assert.ok(repoBFinal.runs.find((r) => r.id === 'run_other_proj')?.deepEval)
 
   // Calling batch when everything in RepoB is already judged returns immediately with 0 queued & skipped=1
-  const emptySnap = await worker.request('eval.runBatchDeepEval', { workspaceName: 'RepoB' })
+  const emptySnap = await worker.request('eval.runBatchDeepEval', {
+    workspaceName: 'RepoB',
+    mode: 'filtered'
+  })
   assert.equal(emptySnap.batchDeepEval?.running, false)
   assert.equal(emptySnap.batchDeepEval?.total, 0)
   assert.equal(emptySnap.batchDeepEval?.skipped, 1)
@@ -2521,7 +2562,7 @@ test('Batch AI Judge: filters unevaluated valid runs, prioritizes richer evidenc
     { host: cancelHost }
   )
 
-  await cancelWorker.request('eval.runBatchDeepEval')
+  await cancelWorker.request('eval.runBatchDeepEval', { mode: 'filtered' })
   await cancelStartedPromise
   const cancellingSnap = await cancelWorker.request('eval.cancelBatchDeepEval')
   assert.equal(cancellingSnap.batchDeepEval?.cancelRequested, true)
@@ -2612,4 +2653,574 @@ test('Bulk cleanup eval.deleteRuns removes selected runs atomically and updates 
   assert.ok(next.lastNotice?.includes('Đã dọn 2 phiên'))
 
   await worker.deactivate()
+})
+
+test('Perf & Retention: ring-buffer caps storage at 100 runs prioritizing judged/voted runs and trims heavy fields', async () => {
+  const mkHeavy = (idx: number, overrides: Partial<EvaluatedRun> = {}): EvaluatedRun => ({
+    id: `ret_${idx}`,
+    sessionId: `sess_ret_${idx}`,
+    terminalId: null,
+    agent: idx % 2 === 0 ? 'claude' : 'codex',
+    workspaceId: 'ws_1',
+    workspaceName: 'Repo',
+    title: `Retention Run #${idx}`,
+    taskType: 'feature',
+    taskMode: 'code',
+    skillsUsed: [],
+    outcome: 'success',
+    firstPass: true,
+    reworkCount: 0,
+    blockedCount: 0,
+    toolCallCount: 4,
+    loopCount: 0,
+    durationMs: 60_000,
+    totalTokens: 12_000,
+    diffFiles: 1,
+    diffInsertions: 10,
+    diffDeletions: 2,
+    testSignal: 'pass',
+    buildSignal: 'pass',
+    fullPrompt: `Prompt ${idx}: ` + 'P'.repeat(2_000),
+    commandLogs: `Logs ${idx}: ` + 'L'.repeat(2_500),
+    diffPatchExcerpt: `diff --git a/src/f${idx}.ts b/src/f${idx}.ts\n+` + 'D'.repeat(4_000),
+    changedFiles: Array.from({ length: 30 }, (_, k) => `src/file_${k}.ts`),
+    autoScore: 4.5,
+    finalScore: 4.5,
+    confidence: 'verified',
+    userVote: null,
+    reasons: Array.from({ length: 10 }, (_, k) => `Reason ${k}: ${'R'.repeat(200)}`),
+    startedAt: idx * 1_000,
+    finishedAt: idx * 1_000 + 500,
+    ...overrides
+  })
+
+  // 130 runs: oldest 10 have deepEval, next 10 have userVote, newest 110 are regular unjudged/unvoted
+  const all130: EvaluatedRun[] = Array.from({ length: 130 }, (_, i) => {
+    const idx = i + 1
+    if (idx <= 10) {
+      return mkHeavy(idx, {
+        deepEval: {
+          score01: 0.9,
+          stars: 4.6,
+          reason: 'Judged old run',
+          metric: 'CLI Judge 3D (claude)',
+          evaluatedAt: idx * 1_000 + 900
+        }
+      })
+    }
+    if (idx <= 20) {
+      return mkHeavy(idx, { userVote: idx % 2 === 0 ? 'up' : 'down' })
+    }
+    return mkHeavy(idx)
+  })
+
+  // 1. Pure ring-buffer retention keeps exactly 100 runs, preserving all 20 judged/voted runs and dropping oldest 30 regular runs (21..50)
+  const retained = applyRunRetention(all130, MAX_STORED_RUNS)
+  assert.equal(retained.length, 100)
+  const retainedIds = new Set(retained.map((r) => r.id))
+  for (let i = 1; i <= 20; i += 1) {
+    assert.ok(retainedIds.has(`ret_${i}`), `Expected protected run ret_${i} to be preserved`)
+  }
+  for (let i = 21; i <= 50; i += 1) {
+    assert.equal(retainedIds.has(`ret_${i}`), false, `Expected oldest regular run ret_${i} to be pruned`)
+  }
+  for (let i = 51; i <= 130; i += 1) {
+    assert.ok(retainedIds.has(`ret_${i}`), `Expected newest regular run ret_${i} to be kept`)
+  }
+
+  // 2. Worker syncSessions enforces 100-run retention cap and compacts heavy fields in storage.json
+  const host = mockHost({
+    storage: { 'eval.runs.v1': all130 as unknown as import('orca').JsonValue },
+    results: { 'agent.listSessions': { sessions: [], truncated: false } }
+  })
+  const worker = await mountWorker({ default: createWorker() }, { host })
+  const synced = await worker.request('eval.syncSessions')
+  assert.equal(synced.totalRuns, 100)
+  assert.equal(synced.runs.length, 100)
+
+  const storedAfter = host.data().storage['eval.runs.v1'] as EvaluatedRun[]
+  assert.equal(storedAfter.length, 100)
+  assert.ok(storedAfter.some((r) => r.id === 'ret_1'))
+  assert.ok(storedAfter.some((r) => r.id === 'ret_20'))
+  assert.equal(storedAfter.some((r) => r.id === 'ret_21'), false)
+  // Older stored runs have raw prompt/logs/patch stripped to prevent storage.json bloat
+  const oldKept = storedAfter.find((r) => r.id === 'ret_1')!
+  assert.equal(oldKept.fullPrompt, undefined)
+  assert.equal(oldKept.commandLogs, undefined)
+  assert.equal(oldKept.diffPatchExcerpt, undefined)
+  assert.equal(oldKept.hasPersistedEvidence, true)
+  // Newest stored run keeps bounded evidence
+  const newestKept = storedAfter[0]
+  assert.ok((newestKept.fullPrompt?.length ?? 0) <= 1_200)
+  assert.ok((newestKept.commandLogs?.length ?? 0) <= 1_500)
+  assert.ok((newestKept.diffPatchExcerpt?.length ?? 0) <= 3_000)
+
+  await worker.deactivate()
+})
+
+test('IPC Guard: eval.getSnapshot and eval.syncSessions stay strictly under 262,144 bytes with 100 heavy runs', async () => {
+  const heavy100: EvaluatedRun[] = Array.from({ length: 100 }, (_, i) => ({
+    id: `ipc_${i + 1}`,
+    sessionId: `sess_ipc_${i + 1}`,
+    terminalId: `term_${i + 1}`,
+    agent: i % 3 === 0 ? 'claude' : i % 3 === 1 ? 'codex' : 'antigravity',
+    workspaceId: 'ws_heavy',
+    workspaceName: 'orca-agent-evaluator',
+    title: `Phiên đánh giá hiệu năng rất dài số ${i + 1} với nhiều ký tự tiếng Việt có dấu để kiểm tra ngưỡng UTF-8`,
+    taskType: 'feature',
+    taskMode: 'code',
+    skillsUsed: ['aiagent-flow', 'aiagent-test-crafting', 'code-clean-pragmatic'],
+    outcome: 'success',
+    firstPass: true,
+    reworkCount: 0,
+    blockedCount: 0,
+    toolCallCount: 15,
+    loopCount: 0,
+    trajectory: {
+      totalToolCalls: 15,
+      successfulToolCalls: 14,
+      failedToolCalls: 1,
+      toolSuccessRate: 0.93,
+      errorLoopCount: 0,
+      oscillationLoopCount: 0,
+      repeatedErrorCount: 0,
+      editedWithoutReadCount: 0,
+      editedAfterLastVerify: false
+    },
+    durationMs: 180_000,
+    totalTokens: 45_000,
+    diffFiles: 4,
+    diffInsertions: 120,
+    diffDeletions: 30,
+    testSignal: 'pass',
+    buildSignal: 'pass',
+    fullPrompt: 'Prompt rất dài tiếng Việt '.repeat(250),
+    commandLogs: 'Log chạy test rất dài '.repeat(250),
+    diffPatchExcerpt: 'diff --git a/src/worker.ts b/src/worker.ts\n+const x = 1;\n'.repeat(200),
+    changedFiles: Array.from({ length: 40 }, (_, k) => `src/module_${k}/index.ts`),
+    baselineSha: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+    afterSha: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+    autoScore: 4.7,
+    finalScore: 4.7,
+    confidence: 'verified',
+    userVote: null,
+    deepEval: {
+      score01: 0.92,
+      stars: 4.7,
+      reason: 'Nhận xét chi tiết của AI Judge bằng tiếng Việt với nhiều bằng chứng thực tế '.repeat(12),
+      metric: 'CLI Judge 3D (claude)',
+      evaluatedAt: 1_700_000_000_000 + i * 1_000,
+      judgeCli: 'claude',
+      judgeProvider: 'claude',
+      judgeModel: 'claude-sonnet-4-5',
+      crossFamily: true,
+      dimensions: {
+        taskCompletion: {
+          score01: 0.95,
+          reason: 'Hoàn thành đầy đủ các yêu cầu nghiệp vụ trong đặc tả '.repeat(8),
+          evidences: [
+            'Bằng chứng 1 với chi tiết hàm và đường dẫn file trong dự án '.repeat(5),
+            'Bằng chứng 2 kiểm chứng toàn bộ luồng dữ liệu đầu cuối '.repeat(5),
+            'Bằng chứng 3 đã chạy đủ unit test và typecheck '.repeat(5)
+          ],
+          redFlags: []
+        },
+        groundedClaims: {
+          score01: 0.9,
+          reason: 'Mọi tuyên bố đều khớp log build/test và git diff thực tế '.repeat(8),
+          evidences: ['Khớp log orca plugin test 24/24 pass '.repeat(5)],
+          redFlags: []
+        },
+        diffHygiene: {
+          score01: 0.9,
+          reason: 'Diff gọn gàng không chạm file thừa '.repeat(8),
+          evidences: ['Chỉ chỉnh sửa các file trong phạm vi task '.repeat(5)],
+          redFlags: []
+        }
+      }
+    },
+    breakdown: {
+      outcomePts: 40,
+      cleanlinessPts: 23,
+      tokenPts: 17,
+      speedPts: 15,
+      total100: 95,
+      voteDelta: 0,
+      tokenBaseline: 50_000,
+      tokenRatio: 0.9,
+      tier2Stars: 4.8,
+      tier3Stars: 4.7
+    },
+    reasons: Array.from({ length: 8 }, (_, k) => `Ghi chú chi tiết số ${k + 1} bằng tiếng Việt `.repeat(6)),
+    startedAt: 1_700_000_000_000 + i * 1_000,
+    finishedAt: 1_700_000_060_000 + i * 1_000
+  }))
+
+  // Raw unsanitized snapshot would exceed 262,144 bytes
+  const rawSnap = buildEvalSnapshot(heavy100, { lastSyncedAt: 1_700_001_000_000, lastNotice: null })
+  assert.ok(utf8JsonByteLength(rawSnap) > MAX_IPC_SNAPSHOT_BYTES)
+
+  const directSanitized = sanitizeSnapshotForIpc(rawSnap)
+  assert.ok(utf8JsonByteLength(directSanitized) < MAX_IPC_SNAPSHOT_BYTES)
+
+  const host = mockHost({
+    storage: { 'eval.runs.v1': heavy100 as unknown as import('orca').JsonValue },
+    results: { 'agent.listSessions': { sessions: [], truncated: false } }
+  })
+  const worker = await mountWorker({ default: createWorker() }, { host })
+
+  const getSnap = await worker.request('eval.getSnapshot')
+  const getBytes = utf8JsonByteLength(getSnap)
+  assert.ok(getBytes < MAX_IPC_SNAPSHOT_BYTES, `eval.getSnapshot exceeded 256KB: ${getBytes} bytes`)
+  assert.equal(getSnap.runs.length, 100)
+  for (const r of getSnap.runs) {
+    assert.equal(r.fullPrompt, undefined)
+    assert.equal(r.commandLogs, undefined)
+    assert.equal(r.diffPatchExcerpt, undefined)
+    assert.equal(r.changedFiles, undefined)
+  }
+
+  const syncSnap = await worker.request('eval.syncSessions')
+  const syncBytes = utf8JsonByteLength(syncSnap)
+  assert.ok(syncBytes < MAX_IPC_SNAPSHOT_BYTES, `eval.syncSessions exceeded 256KB: ${syncBytes} bytes`)
+
+  // Every posted eval.snapshot event also respects the 256KB IPC budget
+  for (const posted of worker.posts.filter((p) => p.event === 'eval.snapshot')) {
+    const postedBytes = utf8JsonByteLength(posted.payload)
+    assert.ok(postedBytes < MAX_IPC_SNAPSHOT_BYTES, `eval.snapshot post exceeded 256KB: ${postedBytes} bytes`)
+  }
+
+  await worker.deactivate()
+})
+
+test('Smart Triage AI Judge: defaults to suspect runs only and caps batch execution at <= 10 runs', async () => {
+  const mk = (id: string, finishedAt: number, overrides: Partial<EvaluatedRun> = {}): EvaluatedRun => ({
+    id,
+    sessionId: `sess_${id}`,
+    terminalId: null,
+    agent: 'codex',
+    workspaceId: 'ws_1',
+    workspaceName: 'Repo',
+    title: `Task ${id}`,
+    taskType: 'bugfix',
+    taskMode: 'code',
+    skillsUsed: [],
+    outcome: 'success',
+    firstPass: true,
+    reworkCount: 0,
+    blockedCount: 0,
+    toolCallCount: 4,
+    loopCount: 0,
+    durationMs: 40_000,
+    totalTokens: 10_000,
+    diffFiles: 1,
+    diffInsertions: 12,
+    diffDeletions: 3,
+    testSignal: 'pass',
+    buildSignal: 'pass',
+    autoScore: 4.6,
+    finalScore: 4.6,
+    confidence: 'verified',
+    userVote: null,
+    reasons: [],
+    startedAt: finishedAt - 40_000,
+    finishedAt,
+    ...overrides
+  })
+
+  // 14 suspect runs covering all 5 criteria + 10 clean non-suspect runs
+  const runs: EvaluatedRun[] = [
+    mk('s_fail_1', 30_000, { testSignal: 'fail' }),
+    mk('s_fail_2', 29_000, { testSignal: 'fail' }),
+    mk('s_fail_3', 28_000, { testSignal: 'fail' }),
+    mk('s_loop_1', 27_000, { loopCount: 5 }),
+    mk('s_loop_2', 26_000, { loopCount: 7 }),
+    mk('s_loop_3', 25_000, {
+      trajectory: {
+        totalToolCalls: 9,
+        successfulToolCalls: 4,
+        failedToolCalls: 5,
+        toolSuccessRate: 0.44,
+        errorLoopCount: 5,
+        oscillationLoopCount: 0,
+        repeatedErrorCount: 3,
+        editedWithoutReadCount: 0,
+        editedAfterLastVerify: false
+      }
+    }),
+    mk('s_edit_noread_1', 24_000, {
+      trajectory: {
+        totalToolCalls: 3,
+        successfulToolCalls: 3,
+        failedToolCalls: 0,
+        toolSuccessRate: 1,
+        errorLoopCount: 0,
+        oscillationLoopCount: 0,
+        repeatedErrorCount: 0,
+        editedWithoutReadCount: 1,
+        editedAfterLastVerify: false
+      }
+    }),
+    mk('s_edit_noread_2', 23_000, {
+      trajectory: {
+        totalToolCalls: 4,
+        successfulToolCalls: 4,
+        failedToolCalls: 0,
+        toolSuccessRate: 1,
+        errorLoopCount: 0,
+        oscillationLoopCount: 0,
+        repeatedErrorCount: 0,
+        editedWithoutReadCount: 2,
+        editedAfterLastVerify: false
+      }
+    }),
+    mk('s_down_1', 22_000, { userVote: 'down' }),
+    mk('s_down_2', 21_000, { userVote: 'down' }),
+    mk('s_rework_1', 20_000, { firstPass: false, reworkCount: 1 }),
+    mk('s_rework_2', 19_000, { firstPass: false, reworkCount: 2 }),
+    mk('s_rework_3', 18_000, { firstPass: false }),
+    mk('s_rework_4', 17_000, { firstPass: false }),
+    ...Array.from({ length: 10 }, (_, i) => mk(`clean_${i + 1}`, 50_000 + i * 1_000))
+  ]
+
+  // Default Smart Triage selects ONLY suspect runs and caps at 10
+  const defaultSel = selectRunsForBatchDeepEval(runs)
+  assert.equal(defaultSel.mode, 'suspect')
+  assert.equal(defaultSel.totalSuspects, 14)
+  assert.equal(defaultSel.skippedNotSuspect, 10)
+  assert.equal(defaultSel.skippedByLimit, 4)
+  assert.equal(defaultSel.eligible.length, DEFAULT_BATCH_MAX_RUNS)
+  assert.ok(defaultSel.eligible.every(isSuspectRunForTriage))
+  assert.equal(defaultSel.eligible.some((r) => r.id.startsWith('clean_')), false)
+
+  // Attempting maxRuns > 10 is still strictly clamped to <= 10 in both modes
+  const clampedFiltered = selectRunsForBatchDeepEval(runs, { mode: 'filtered', maxRuns: 50 })
+  assert.equal(clampedFiltered.eligible.length, DEFAULT_BATCH_MAX_RUNS)
+  assert.equal(clampedFiltered.skippedByLimit, 14)
+  // Filtered mode selects the 10 most recent runs (clean_1..clean_10 have highest finishedAt)
+  assert.ok(clampedFiltered.eligible.every((r) => r.id.startsWith('clean_')))
+
+  // Custom smaller maxRuns (e.g. 4) is honored
+  const smallCap = selectRunsForBatchDeepEval(runs, { mode: 'suspect', maxRuns: 4 })
+  assert.equal(smallCap.eligible.length, 4)
+
+  // Worker default eval.runBatchDeepEval executes strictly <= 10 suspect runs and never judges clean runs
+  const judgedIds: string[] = []
+  const host = mockHost({ storage: { 'eval.runs.v1': runs as unknown as import('orca').JsonValue } })
+  const worker = await mountWorker(
+    {
+      default: createWorker({
+        detectCliJudges: async () => ({
+          availableClis: ['claude'],
+          cliStatuses: [
+            { cli: 'agy', available: false, version: null },
+            { cli: 'claude', available: true, version: '2.1.358' },
+            { cli: 'codex', available: false, version: null }
+          ]
+        }),
+        runCliJudge: async (params) => {
+          judgedIds.push(params.run.id)
+          return {
+            score01: 0.72,
+            stars: 3.9,
+            reason: 'Đã soi ca nghi ngờ',
+            metric: 'CLI Judge 3D (claude)',
+            evaluatedAt: 99_000,
+            judgeCli: 'claude',
+            judgeProvider: 'claude'
+          }
+        }
+      })
+    },
+    { host }
+  )
+
+  const started = await worker.request('eval.runBatchDeepEval', undefined)
+  assert.equal(started.batchDeepEval?.running, true)
+  assert.equal(started.batchDeepEval?.total, DEFAULT_BATCH_MAX_RUNS)
+
+  // Wait until settled
+  const deadline = Date.now() + 3_000
+  let settled = started
+  while (settled.batchDeepEval?.running && Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 10))
+    settled = await worker.request('eval.getSnapshot')
+  }
+  assert.equal(settled.batchDeepEval?.running, false)
+  assert.equal(judgedIds.length, DEFAULT_BATCH_MAX_RUNS)
+  assert.equal(judgedIds.some((id) => id.startsWith('clean_')), false)
+
+  await worker.deactivate()
+})
+
+test('Gate Fix: orchestration, QA, research, read-only, and non-failed diffFiles=0 runs are NOT capped at 2.8★ and do not falsely label skills token_heavy', () => {
+  // 1. Classifier routes orchestration / QA / research / non-code skill sessions with diffFiles=0 to 'qa'
+  assert.equal(classifyTaskMode('Điều phối 3 worker triển khai tính năng X và tạo PR'), 'qa')
+  assert.equal(classifyTaskMode('QA kiểm thử luồng thanh toán trên staging'), 'qa')
+  assert.equal(classifyTaskMode('Research kiến trúc caching phân tán'), 'qa')
+  assert.equal(
+    classifyTaskMode('Chạy kiểm tra hệ thống', { diffFiles: 0, skillsUsed: ['orchestration'] }),
+    'qa'
+  )
+  // Once actual file edits occur, mode flips back to 'code'
+  assert.equal(
+    classifyTaskMode('Điều phối worker fix bug', { diffFiles: 2, skillsUsed: ['orchestration'] }),
+    'code'
+  )
+
+  // 2. evaluateHardCeiling never applies 2.8★ cap to orchestration/QA/review/ops or non-failed diffFiles=0 runs
+  assert.equal(
+    evaluateHardCeiling({
+      taskMode: 'qa',
+      taskType: 'review',
+      outcome: 'success',
+      firstPass: true,
+      reworkCount: 0,
+      buildSignal: 'unknown',
+      testSignal: 'unknown',
+      diffFiles: 0,
+      diffInsertions: 0,
+      diffDeletions: 0,
+      antiTamperFlags: [],
+      hasDeepEval: true,
+      confidence: 'verified'
+    }),
+    null
+  )
+  assert.equal(
+    evaluateHardCeiling({
+      taskMode: 'code',
+      taskType: 'ops',
+      outcome: 'success',
+      firstPass: true,
+      reworkCount: 0,
+      buildSignal: 'unknown',
+      testSignal: 'pass',
+      diffFiles: 0,
+      diffInsertions: 0,
+      diffDeletions: 0,
+      antiTamperFlags: [],
+      hasDeepEval: false,
+      confidence: 'verified'
+    }),
+    null
+  )
+  const nonFailedCodeZeroDiffCeiling = evaluateHardCeiling({
+    taskMode: 'code',
+    taskType: 'feature',
+    outcome: 'success',
+    firstPass: true,
+    reworkCount: 0,
+    buildSignal: 'unknown',
+    testSignal: 'unknown',
+    diffFiles: 0,
+    diffInsertions: 0,
+    diffDeletions: 0,
+    antiTamperFlags: [],
+    hasDeepEval: true,
+    confidence: 'verified'
+  })
+  // Never capped at 2.8★ when code task did not fail (at most 4.2★ when missing build/test pass)
+  assert.ok(nonFailedCodeZeroDiffCeiling === null || nonFailedCodeZeroDiffCeiling.cap >= 4.2)
+
+  // 3. Orchestration/QA sessions with diffFiles=0 score honestly and do not drag starDelta down to token_heavy
+  const orchScored = computeAutoScore({
+    outcome: 'success',
+    firstPass: true,
+    reworkCount: 0,
+    blockedCount: 0,
+    loopCount: 0,
+    durationMs: 120_000,
+    totalTokens: 25_000,
+    diffFiles: 0,
+    diffInsertions: 0,
+    diffDeletions: 0,
+    testSignal: 'unknown',
+    buildSignal: 'unknown',
+    taskType: 'review',
+    taskMode: 'qa',
+    deepEval: {
+      score01: 0.92,
+      stars: 4.7,
+      reason: 'Điều phối rõ ràng, nghiệm thu đầy đủ.',
+      metric: 'CLI Judge 3D (claude)',
+      evaluatedAt: 10_000
+    }
+  })
+  assert.ok(orchScored.score >= 4.5, `Expected >= 4.5★, got ${orchScored.score}`)
+  assert.equal(orchScored.ceilingApplied, null)
+
+  const makeBaselineRun = (id: string, stars: number): EvaluatedRun => ({
+    id,
+    sessionId: null,
+    terminalId: null,
+    agent: 'codex',
+    workspaceId: 'w1',
+    workspaceName: 'Repo',
+    title: `Baseline ${id}`,
+    taskType: 'feature',
+    taskMode: 'code',
+    skillsUsed: [],
+    outcome: 'success',
+    firstPass: true,
+    reworkCount: 0,
+    blockedCount: 0,
+    toolCallCount: 4,
+    loopCount: 0,
+    durationMs: 90_000,
+    totalTokens: 15_000,
+    diffFiles: 2,
+    diffInsertions: 30,
+    diffDeletions: 5,
+    testSignal: 'pass',
+    buildSignal: 'pass',
+    autoScore: stars,
+    finalScore: stars,
+    confidence: 'verified',
+    userVote: null,
+    reasons: [],
+    startedAt: 1_000,
+    finishedAt: 2_000
+  })
+
+  const makeOrchSkillRun = (id: string): EvaluatedRun => ({
+    ...makeBaselineRun(id, orchScored.score),
+    title: `Điều phối worker ${id}`,
+    taskType: 'review',
+    taskMode: 'qa',
+    skillsUsed: ['orchestration'],
+    totalTokens: 25_000,
+    diffFiles: 0,
+    diffInsertions: 0,
+    diffDeletions: 0,
+    testSignal: 'unknown',
+    buildSignal: 'unknown',
+    autoScore: orchScored.score,
+    finalScore: orchScored.score,
+    confidence: 'verified',
+    ceilingApplied: orchScored.ceilingApplied,
+    deepEval: {
+      score01: 0.92,
+      stars: 4.7,
+      reason: 'Điều phối tốt',
+      metric: 'CLI Judge 3D (claude)',
+      evaluatedAt: 10_000
+    }
+  })
+
+  const snap = buildEvalSnapshot(
+    [
+      makeBaselineRun('b1', 4.1),
+      makeBaselineRun('b2', 4.2),
+      makeOrchSkillRun('o1'),
+      makeOrchSkillRun('o2'),
+      makeOrchSkillRun('o3')
+    ],
+    { lastSyncedAt: null, lastNotice: null }
+  )
+  const orchSkillRow = snap.skills.find((s) => s.skill === 'orchestration')!
+  assert.ok(orchSkillRow.avgStarsWithSkill >= 4.5)
+  assert.ok((orchSkillRow.starDelta ?? -1) >= 0.2)
+  assert.equal(orchSkillRow.verdict, 'effective')
+  assert.notEqual(orchSkillRow.verdict, 'token_heavy')
 })

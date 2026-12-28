@@ -74,6 +74,20 @@ const NON_SKILL_SLASH_COMMANDS = new Set([
 const EXPLICIT_READONLY_PATTERN =
   /(?:chỉ\s+đọc|không\s+sửa\s+code|không\s+chỉnh\s+sửa|read[\s-]?only|do\s+not\s+(?:edit|modify|change)|don't\s+(?:edit|modify|change)|no\s+code\s+changes?)/i
 
+const ORCHESTRATION_OR_NON_CODE_PATTERN =
+  /(?:điều\s+phối|phân\s+công|giao\s+việc|chạy\s+worker|giám\s+sát|báo\s+cáo\s+tiến\s+độ|kiểm\s+thử\s+qa|qa\s+kiểm\s+thử|chạy\s+qa|trace\s+(?:old[_\s]?flow|flow|luồng)|\b(?:orchestrat(?:e|ion|or)|coordinat(?:e|or|ion)|dispatch(?:ed)?\s+workers?|worker-start|swarm|teamwork|qa\s+(?:check|verify|test|audit|review)|triage)\b)/i
+
+const NON_CODE_SKILL_NAMES = new Set([
+  'orchestration',
+  'aiagent-review',
+  'flow-spec-review',
+  'flow-old-flow-analysis',
+  'flow-requirements-elicitation',
+  'ops-project-discovery',
+  'flow-onboard',
+  'flow-delivery-report'
+])
+
 const QA_INTENT_PATTERN =
   /(?:giải\s+thích|phân\s+tích|tại\s+sao|vì\s+sao|như\s+thế\s+nào|là\s+gì|tóm\s+tắt|nghiên\s+cứu|so\s+sánh|rà\s+soát|phản\s+biện|\b(?:explain|analy[sz]e|research|how\s+does|how\s+do|why\s+does|why\s+is|what\s+is|summari[sz]e|compare|review|audit|investigate)\b)/i
 
@@ -206,14 +220,15 @@ const COMMAND_LOG_SIGNAL_PATTERN =
   /(?:pass|fail|error|warn|tsc|pytest|vitest|jest|cargo|dotnet|go\s+test|orca\s+plugin|assert|exit(?:ed)?\s+with\s+code|build|compiled|test\s+result)/i
 
 /**
- * Checks whether a prompt explicitly asks for read-only Q&A/analysis without code edits.
- * Formula: Prioritize explicit read-only phrases, then QA intent absent write-action verbs.
- * Warning: Keeps mixed prompts like "Phân tích và sửa lỗi" classified as code tasks.
+ * Checks whether a prompt asks for read-only Q&A, analysis, research, QA, or worker orchestration without direct code edits.
+ * Formula: Match explicit read-only or orchestration/QA phrases first, then QA intent absent write-action verbs.
+ * Warning: Keeps direct code prompts like "Phân tích bug auth rồi sửa lỗi" classified as code tasks.
  */
 export function isReadOnlyQaPrompt(text: string): boolean {
   const clean = text.trim()
   if (!clean) return false
   if (EXPLICIT_READONLY_PATTERN.test(clean)) return true
+  if (ORCHESTRATION_OR_NON_CODE_PATTERN.test(clean)) return true
   if (CODE_WRITE_INTENT_PATTERN.test(clean)) return false
   if (QA_INTENT_PATTERN.test(clean)) return true
   if (clean.endsWith('?') && clean.length >= 10) return true
@@ -232,18 +247,22 @@ export function isWriteToolName(toolName: string | null | undefined): boolean {
 }
 
 /**
- * Classifies whether a run operates in 'code' (code-changing) or 'qa' (read-only analysis) mode.
- * Formula: Observed code edits (diffFiles > 0 or write tool) force 'code'; otherwise check QA intent.
+ * Classifies whether a run operates in 'code' (code-changing) or 'qa' (read-only/orchestration/analysis) mode.
+ * Formula: Observed code edits (diffFiles > 0 or write tool) force 'code'; otherwise check QA/orchestration cues or non-code skills.
  * Warning: Users can override taskMode directly from the panel if heuristic differs from intent.
  */
 export function classifyTaskMode(
   text: string,
-  signals?: { diffFiles?: number; hasWriteTool?: boolean }
+  signals?: { diffFiles?: number; hasWriteTool?: boolean; skillsUsed?: readonly string[] }
 ): TaskMode {
   if ((signals?.diffFiles ?? 0) > 0 || signals?.hasWriteTool) {
     return 'code'
   }
-  return isReadOnlyQaPrompt(text) ? 'qa' : 'code'
+  if (isReadOnlyQaPrompt(text)) return 'qa'
+  if (signals?.skillsUsed?.some((s) => NON_CODE_SKILL_NAMES.has(s.toLowerCase()))) {
+    return 'qa'
+  }
+  return 'code'
 }
 
 /**

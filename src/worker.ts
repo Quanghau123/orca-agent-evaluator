@@ -41,6 +41,8 @@ import {
 import {
   ALL_FEEDBACK_TAGS,
   JUDGE_MODE_LABELS,
+  MAX_IPC_SNAPSHOT_BYTES,
+  MAX_STORED_RUNS,
   selectRunsForBatchDeepEval,
   type AntiTamperFlag,
   type BatchDeepEvalFilter,
@@ -49,6 +51,8 @@ import {
   type BuildSignal,
   type CalibrationCase,
   type DeepEvalConfigStatus,
+  type DeepEvalDimensionScore,
+  type DeepEvalDimensions,
   type DeepEvalResult,
   type EvalOutcome,
   type EvalSnapshot,
@@ -79,8 +83,14 @@ const STORAGE_CALIBRATION_KEY = 'eval.calibration.v1'
 const CLI_PROBE_CACHE_TTL_MS = 30_000
 const REWORK_WINDOW_MS = 10 * 60_000
 const MAX_HISTORY_DURATION_MS = 2 * 60 * 60_000
-const MAX_STORED_RUNS = 200
-const MAX_EVIDENCE_RUNS = 30
+const MAX_EVIDENCE_RUNS = 15
+const SAFE_IPC_SNAPSHOT_BYTES = 240_000
+const MAX_STORAGE_TITLE_CHARS = 120
+const MAX_STORAGE_PROMPT_CHARS = 1_200
+const MAX_STORAGE_LOGS_CHARS = 1_500
+const MAX_STORAGE_PATCH_CHARS = 3_000
+const MAX_STORAGE_CHANGED_FILES = 25
+const MAX_STORAGE_REASONS = 6
 const MAX_CALIBRATION_CASES = 8
 const MAX_TRACE_TOOL_EVENTS = 120
 
@@ -314,6 +324,7 @@ function normalizeStoredRun(raw: unknown): EvaluatedRun | null {
       ? { baselineSha: r.baselineSha }
       : {}),
     ...(typeof r.afterSha === 'string' || r.afterSha === null ? { afterSha: r.afterSha } : {}),
+    ...(r.hasPersistedEvidence === true ? { hasPersistedEvidence: true } : {}),
     autoScore: typeof r.autoScore === 'number' ? r.autoScore : 3.0,
     finalScore: typeof r.finalScore === 'number' ? r.finalScore : 3.0,
     ...(r.confidence === 'verified' ||
@@ -333,6 +344,236 @@ function normalizeStoredRun(raw: unknown): EvaluatedRun | null {
   }
 }
 
+function isRetentionProtectedRun(run: EvaluatedRun): boolean {
+  return Boolean(run.deepEval) || run.userVote === 'up' || run.userVote === 'down'
+}
+
+/**
+ * Applies a ring-buffer retention cap on persisted runs, preserving judged and user-voted runs first.
+ * Formula: Keep newest protected runs (deepEval or userVote) up to maxRuns, fill remaining slots with newest regular runs, then sort newest-first.
+ * Warning: Guarantees output length <= maxRuns (default 100) without mutating input array.
+ */
+export function applyRunRetention(
+  runs: readonly EvaluatedRun[],
+  maxRuns = MAX_STORED_RUNS
+): EvaluatedRun[] {
+  const limit = Math.max(1, Math.floor(maxRuns))
+  const sorted = [...runs].sort((a, b) => b.finishedAt - a.finishedAt)
+  if (sorted.length <= limit) return sorted
+
+  const protectedRuns: EvaluatedRun[] = []
+  const regularRuns: EvaluatedRun[] = []
+  for (const run of sorted) {
+    if (isRetentionProtectedRun(run)) protectedRuns.push(run)
+    else regularRuns.push(run)
+  }
+
+  const keptProtected = protectedRuns.slice(0, limit)
+  const remainingSlots = Math.max(0, limit - keptProtected.length)
+  const keptRegular = regularRuns.slice(0, remainingSlots)
+  return [...keptProtected, ...keptRegular].sort((a, b) => b.finishedAt - a.finishedAt)
+}
+
+function compactDimensionScore(dim: DeepEvalDimensionScore): DeepEvalDimensionScore {
+  return {
+    score01: dim.score01,
+    reason: dim.reason.slice(0, 220),
+    evidences: dim.evidences.slice(0, 3).map((e) => e.slice(0, 160)),
+    redFlags: dim.redFlags.slice(0, 3).map((rf) => rf.slice(0, 160))
+  }
+}
+
+function compactDeepEval(
+  deepEval: DeepEvalResult,
+  mode: 'storage' | 'full_ipc' | 'compact_dims' | 'minimal'
+): DeepEvalResult {
+  const maxReason = mode === 'minimal' ? 120 : mode === 'compact_dims' ? 220 : 420
+  const { dimensions, ...rest } = deepEval
+  const base: DeepEvalResult = {
+    ...rest,
+    reason: deepEval.reason.slice(0, maxReason),
+    ...(deepEval.biasWarning ? { biasWarning: deepEval.biasWarning.slice(0, 220) } : {})
+  }
+  if (!dimensions || mode === 'compact_dims' || mode === 'minimal') {
+    return base
+  }
+  const compactDims: DeepEvalDimensions = {
+    taskCompletion: compactDimensionScore(dimensions.taskCompletion),
+    groundedClaims: compactDimensionScore(dimensions.groundedClaims),
+    ...(dimensions.diffHygiene !== undefined
+      ? {
+          diffHygiene: dimensions.diffHygiene ? compactDimensionScore(dimensions.diffHygiene) : null
+        }
+      : {})
+  }
+  return { ...base, dimensions: compactDims }
+}
+
+/**
+ * Trims heavy per-run evidence fields before persisting to storage.json to prevent unbounded disk bloat.
+ * Formula: Bound prompt/logs/patch/reasons lengths; strip raw evidence outside the recent evidence window while preserving hasPersistedEvidence.
+ * Warning: Never removes score, trajectory, DeepEval verdict, or user vote metadata.
+ */
+export function compactRunForStorage(run: EvaluatedRun, keepEvidence: boolean): EvaluatedRun {
+  const hadEvidence = Boolean(
+    run.hasPersistedEvidence ||
+      run.fullPrompt?.trim() ||
+      run.commandLogs?.trim() ||
+      run.diffPatchExcerpt?.trim()
+  )
+  const {
+    fullPrompt,
+    commandLogs,
+    diffPatchExcerpt,
+    changedFiles,
+    deepEval,
+    ...rest
+  } = run
+
+  const trimmedReasons = run.reasons.slice(0, MAX_STORAGE_REASONS).map((s) => s.slice(0, 180))
+  const compactedBase: EvaluatedRun = {
+    ...rest,
+    title: run.title.slice(0, MAX_STORAGE_TITLE_CHARS),
+    reasons: trimmedReasons,
+    ...(deepEval ? { deepEval: compactDeepEval(deepEval, 'storage') } : {}),
+    ...(hadEvidence ? { hasPersistedEvidence: true } : {})
+  }
+
+  if (!keepEvidence) {
+    return compactedBase
+  }
+
+  return {
+    ...compactedBase,
+    ...(fullPrompt?.trim() ? { fullPrompt: fullPrompt.slice(0, MAX_STORAGE_PROMPT_CHARS) } : {}),
+    ...(commandLogs?.trim() ? { commandLogs: commandLogs.slice(-MAX_STORAGE_LOGS_CHARS) } : {}),
+    ...(diffPatchExcerpt?.trim()
+      ? { diffPatchExcerpt: diffPatchExcerpt.slice(0, MAX_STORAGE_PATCH_CHARS) }
+      : {}),
+    ...(changedFiles && changedFiles.length > 0
+      ? { changedFiles: changedFiles.slice(0, MAX_STORAGE_CHANGED_FILES) }
+      : {})
+  }
+}
+
+function sanitizeRunForIpc(
+  run: EvaluatedRun,
+  detailLevel: 'full' | 'compact_dims' | 'minimal'
+): EvaluatedRun {
+  const hadEvidence = Boolean(
+    run.hasPersistedEvidence ||
+      run.fullPrompt?.trim() ||
+      run.commandLogs?.trim() ||
+      run.diffPatchExcerpt?.trim()
+  )
+  const {
+    fullPrompt: _fp,
+    commandLogs: _cl,
+    diffPatchExcerpt: _dp,
+    changedFiles: _cf,
+    baselineSha: _bs,
+    afterSha: _as,
+    deepEval,
+    ...rest
+  } = run
+
+  const reasons =
+    detailLevel === 'minimal'
+      ? []
+      : detailLevel === 'compact_dims'
+        ? run.reasons.slice(0, 3).map((s) => s.slice(0, 140))
+        : run.reasons.slice(0, MAX_STORAGE_REASONS).map((s) => s.slice(0, 160))
+
+  const nextDeepEval = deepEval
+    ? compactDeepEval(
+        deepEval,
+        detailLevel === 'full' ? 'full_ipc' : detailLevel
+      )
+    : undefined
+
+  return {
+    ...rest,
+    title: run.title.slice(0, detailLevel === 'minimal' ? 80 : MAX_STORAGE_TITLE_CHARS),
+    reasons,
+    ...(hadEvidence ? { hasPersistedEvidence: true } : {}),
+    ...(nextDeepEval ? { deepEval: nextDeepEval } : {})
+  }
+}
+
+const UTF8_ENCODER = new TextEncoder()
+
+/**
+ * Computes the exact UTF-8 byte length of a JSON-serialized payload.
+ * Formula: Encode JSON.stringify(value) via TextEncoder and read .byteLength.
+ * Warning: Used for strict IPC frame budget checks (< 262,144 bytes) without requiring @types/node Buffer.
+ */
+export function utf8JsonByteLength(value: unknown): number {
+  return UTF8_ENCODER.encode(JSON.stringify(value)).byteLength
+}
+
+/**
+ * Strips storage-only raw logs/patches and enforces a hard UTF-8 byte ceiling below Orca's 262,144-byte IPC limit.
+ * Formula: Always omit fullPrompt/commandLogs/diffPatchExcerpt/changedFiles; progressively compact older runs if UTF-8 JSON size exceeds maxBytes.
+ * Warning: Target default 240,000 bytes leaves headroom for JSON-RPC envelope framing while preserving UI fields.
+ */
+export function sanitizeSnapshotForIpc(
+  snapshot: EvalSnapshot,
+  maxBytes = SAFE_IPC_SNAPSHOT_BYTES
+): EvalSnapshot {
+  const ceiling = Math.min(Math.max(16_384, maxBytes), MAX_IPC_SNAPSHOT_BYTES - 1_024)
+
+  const stage0: EvalSnapshot = {
+    ...snapshot,
+    runs: snapshot.runs.slice(0, MAX_STORED_RUNS).map((r) => sanitizeRunForIpc(r, 'full'))
+  }
+  if (utf8JsonByteLength(stage0) <= ceiling) return stage0
+
+  const stage1: EvalSnapshot = {
+    ...stage0,
+    runs: snapshot.runs
+      .slice(0, MAX_STORED_RUNS)
+      .map((r, idx) => sanitizeRunForIpc(r, idx < 25 ? 'full' : 'compact_dims'))
+  }
+  if (utf8JsonByteLength(stage1) <= ceiling) return stage1
+
+  const stage2: EvalSnapshot = {
+    ...stage1,
+    skills: stage1.skills.map((sk) => ({ ...sk, sampleRuns: sk.sampleRuns.slice(0, 3) })),
+    runs: snapshot.runs
+      .slice(0, MAX_STORED_RUNS)
+      .map((r, idx) => sanitizeRunForIpc(r, idx < 10 ? 'full' : 'minimal'))
+  }
+  if (utf8JsonByteLength(stage2) <= ceiling) return stage2
+
+  const stage3: EvalSnapshot = {
+    ...stage2,
+    ...(stage2.batchDeepEval
+      ? {
+          batchDeepEval: {
+            ...stage2.batchDeepEval,
+            errors: stage2.batchDeepEval.errors.slice(0, 5)
+          }
+        }
+      : {}),
+    matrix: stage2.matrix.map((m) => ({ ...m, explanation: m.explanation.slice(0, 160) })),
+    skills: stage2.skills.map((sk) => ({
+      ...sk,
+      explanation: sk.explanation.slice(0, 160),
+      sampleRuns: []
+    })),
+    runs: snapshot.runs.slice(0, MAX_STORED_RUNS).map((r) => sanitizeRunForIpc(r, 'minimal'))
+  }
+  if (utf8JsonByteLength(stage3) <= ceiling) return stage3
+
+  // Last-resort tail trim guarantees strict compliance under pathological payloads.
+  const trimmedRuns = [...stage3.runs]
+  while (trimmedRuns.length > 0 && utf8JsonByteLength({ ...stage3, runs: trimmedRuns }) > ceiling) {
+    const drop = Math.max(1, Math.ceil(trimmedRuns.length * 0.15))
+    trimmedRuns.splice(Math.max(0, trimmedRuns.length - drop), drop)
+  }
+  return { ...stage3, runs: trimmedRuns }
+}
+
 async function readStoredRuns(orca: OrcaWorkerApi): Promise<EvaluatedRun[]> {
   const raw = await orca.storage.get(STORAGE_RUNS_KEY)
   if (!Array.isArray(raw)) return []
@@ -340,15 +581,15 @@ async function readStoredRuns(orca: OrcaWorkerApi): Promise<EvaluatedRun[]> {
 }
 
 async function saveStoredRuns(orca: OrcaWorkerApi, runs: readonly EvaluatedRun[]): Promise<void> {
-  const bounded = [...runs]
-    .sort((a, b) => b.finishedAt - a.finishedAt)
-    .slice(0, MAX_STORED_RUNS)
-    .map((run, idx) => {
-      if (idx < MAX_EVIDENCE_RUNS) return run
-      const { diffPatchExcerpt: _p, commandLogs: _c, ...slim } = run
-      return slim
-    })
-  await orca.storage.set(STORAGE_RUNS_KEY, bounded as unknown as JsonValue)
+  const retained = applyRunRetention(runs, MAX_STORED_RUNS)
+  let evidenceKept = 0
+  const compacted = retained.map((run, idx) => {
+    const wantsEvidence = !run.deepEval || idx < 5
+    const keepEvidence = wantsEvidence && evidenceKept < MAX_EVIDENCE_RUNS
+    if (keepEvidence) evidenceKept += 1
+    return compactRunForStorage(run, keepEvidence)
+  })
+  await orca.storage.set(STORAGE_RUNS_KEY, compacted as unknown as JsonValue)
 }
 
 async function readStoredCalibrationCases(orca: OrcaWorkerApi): Promise<CalibrationCase[]> {
@@ -411,7 +652,11 @@ function rescoreRun(
   }
 ): EvaluatedRun {
   const taskMode: TaskMode =
-    run.taskMode ?? classifyTaskMode(run.fullPrompt ?? run.title, { diffFiles: run.diffFiles })
+    run.taskMode ??
+    classifyTaskMode(run.fullPrompt ?? run.title, {
+      diffFiles: run.diffFiles,
+      skillsUsed: run.skillsUsed
+    })
   const buildSignal: BuildSignal = run.buildSignal ?? 'unknown'
   const antiTamperFlags = run.antiTamperFlags ?? []
   const tokenBaseline = resolveTokenBaseline(run.taskType, taskMode, context?.tokenMedians)
@@ -452,7 +697,10 @@ function rescoreRun(
   })
   const ceilingForVote = evaluateHardCeiling({
     taskMode,
+    taskType: run.taskType,
     outcome: run.outcome,
+    firstPass: run.firstPass,
+    reworkCount: run.reworkCount,
     buildSignal,
     testSignal: run.testSignal,
     diffFiles: run.diffFiles,
@@ -678,12 +926,13 @@ export function createWorker(deps: WorkerDeps = {}) {
         lastSyncedAt = rawSyncTs
       }
       const alignment = computeJudgeAlignmentMetrics(runs, calibrationCases.length)
-      const snapshot: EvalSnapshot = {
+      const rawSnapshot: EvalSnapshot = {
         ...buildEvalSnapshot(runs, { lastSyncedAt, lastNotice }),
         deepEvalStatus,
         batchDeepEval: { ...batchState, errors: [...batchState.errors] },
         alignment
       }
+      const snapshot = sanitizeSnapshotForIpc(rawSnapshot)
       orca.panels.post('eval.snapshot', snapshot)
       await updateStatusBar(snapshot)
       return snapshot
@@ -797,10 +1046,10 @@ export function createWorker(deps: WorkerDeps = {}) {
                 : 0
             const durationMs = rawDuration <= MAX_HISTORY_DURATION_MS ? rawDuration : 0
             const taskType = classifyTaskType(cleanTitle)
-            const taskMode = classifyTaskMode(cleanTitle)
             const skillsUsed = Array.from(
               new Set([...extractSkillsFromText(cleanTitle), ...tel.skills])
             ).filter(isValidSkillName)
+            const taskMode = classifyTaskMode(cleanTitle, { skillsUsed })
             const totalTokens = sess.totalTokens > 0 ? sess.totalTokens : tel.totalTokens
             const buildSignal = tel.buildSignal
             const testSignal = tel.testSignal
@@ -897,12 +1146,18 @@ export function createWorker(deps: WorkerDeps = {}) {
         let nextTaskType = cur.taskType
         let nextTaskMode =
           cur.taskMode ??
-          classifyTaskMode(cur.fullPrompt ?? cur.title, { diffFiles: cur.diffFiles })
+          classifyTaskMode(cur.fullPrompt ?? cur.title, {
+            diffFiles: cur.diffFiles,
+            skillsUsed: nextSkills
+          })
         if (isCarryOverPlaceholder(cur.title)) {
           const real = cur.sessionId ? getSessionRealTitle(cur.sessionId) : null
           nextTitle = real ?? 'Phiên nối tiếp (Carry-over)'
           nextTaskType = classifyTaskType(nextTitle)
-          nextTaskMode = classifyTaskMode(nextTitle, { diffFiles: cur.diffFiles })
+          nextTaskMode = classifyTaskMode(nextTitle, {
+            diffFiles: cur.diffFiles,
+            skillsUsed: nextSkills
+          })
           changed = true
         }
         if (cur.outcome === 'unconfirmed' && cur.durationMs > MAX_HISTORY_DURATION_MS) {
@@ -998,10 +1253,14 @@ export function createWorker(deps: WorkerDeps = {}) {
 
       lastSyncedAt = now()
       await orca.storage.set(STORAGE_SYNC_TS_KEY, lastSyncedAt)
-      if (importedCount > 0 || enrichedCount > 0) {
+      const needsRetentionCompaction = updatedRuns.length > MAX_STORED_RUNS
+      if (importedCount > 0 || enrichedCount > 0 || needsRetentionCompaction) {
         await saveStoredRuns(orca, updatedRuns)
         await syncCalibrationStore(orca, updatedRuns)
-        lastNotice = `Đã đồng bộ ${importedCount} phiên mới và cập nhật ${enrichedCount} phiên.`
+        lastNotice =
+          importedCount > 0 || enrichedCount > 0
+            ? `Đã đồng bộ ${importedCount} phiên mới và cập nhật ${enrichedCount} phiên.`
+            : `Đã gọn hóa bộ nhớ xuống tối đa ${MAX_STORED_RUNS} phiên gần nhất.`
       } else {
         lastNotice = 'Không có phiên chạy mới nào cần đồng bộ.'
       }
@@ -1214,7 +1473,8 @@ export function createWorker(deps: WorkerDeps = {}) {
 
       const taskMode = classifyTaskMode(trace.fullPrompt || trace.title, {
         diffFiles,
-        hasWriteTool: trace.hasWriteTool
+        hasWriteTool: trace.hasWriteTool,
+        skillsUsed: Array.from(trace.skillsUsed)
       })
       const antiTamperFlags = detectAntiTamperSignals(
         afterSnapshot.patchExcerpt,
@@ -1834,12 +2094,16 @@ export function createWorker(deps: WorkerDeps = {}) {
           const runs = await readStoredRuns(orca)
           const selection = selectRunsForBatchDeepEval(runs, filter)
           const totalSkipped = selection.skippedAlreadyJudged + selection.skippedInvalid
+          const modeLabel =
+            selection.mode === 'suspect' ? 'ca nghi ngờ' : 'theo bộ lọc'
 
           if (selection.eligible.length === 0) {
             const msg =
               selection.totalInScope === 0
                 ? 'Không có phiên nào khớp bộ lọc để chấm AI Judge.'
-                : `Không còn phiên nào cần chấm AI Judge (đã bỏ qua ${totalSkipped} phiên).`
+                : selection.mode === 'suspect'
+                  ? `Không có ca nghi ngờ nào cần chấm AI Judge (đã bỏ qua ${totalSkipped + selection.skippedNotSuspect} phiên).`
+                  : `Không còn phiên nào cần chấm AI Judge (đã bỏ qua ${totalSkipped} phiên).`
             batchState = {
               ...createIdleBatchState(),
               status: 'completed',
@@ -1853,7 +2117,7 @@ export function createWorker(deps: WorkerDeps = {}) {
           }
 
           const firstRun = selection.eligible[0]
-          const startMsg = `Đang chấm AI Judge 1/${selection.eligible.length}: "${firstRun.title}"...`
+          const startMsg = `Đang chấm AI Judge (${modeLabel}) 1/${selection.eligible.length}: "${firstRun.title}"...`
           batchState = {
             running: true,
             cancelRequested: false,
