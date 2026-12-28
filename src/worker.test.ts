@@ -2561,3 +2561,55 @@ test('Batch AI Judge: filters unevaluated valid runs, prioritizes richer evidenc
   await assert.rejects(() => zeroWorker.request('eval.runBatchDeepEval'), /Không tìm thấy CLI Judge nào/)
   await zeroWorker.deactivate()
 })
+
+test('Bulk cleanup eval.deleteRuns removes selected runs atomically and updates snapshot', async () => {
+  const mk = (id: string, diffFiles: number): EvaluatedRun => ({
+    id,
+    sessionId: null,
+    terminalId: null,
+    agent: 'claude',
+    workspaceId: 'w1',
+    workspaceName: 'Repo',
+    title: `Run ${id}`,
+    taskType: 'bugfix',
+    taskMode: 'code',
+    skillsUsed: [],
+    outcome: 'success',
+    firstPass: true,
+    reworkCount: 0,
+    blockedCount: 0,
+    toolCallCount: 2,
+    loopCount: 0,
+    durationMs: 60_000,
+    totalTokens: 5_000,
+    diffFiles,
+    diffInsertions: diffFiles * 10,
+    diffDeletions: diffFiles * 2,
+    testSignal: 'pass',
+    buildSignal: 'pass',
+    autoScore: 4.5,
+    finalScore: 4.5,
+    confidence: 'verified',
+    userVote: null,
+    reasons: [],
+    startedAt: 1000,
+    finishedAt: 61_000
+  })
+
+  const host = mockHost({
+    storage: {
+      'eval.runs.v1': [mk('keep_1', 2), mk('empty_1', 0), mk('empty_2', 0)]
+    }
+  })
+  const worker = await mountWorker({ default: createWorker() }, { host })
+
+  const next = await worker.request('eval.deleteRuns', { runIds: ['empty_1', 'empty_2'] })
+  assert.equal(next.totalRuns, 1)
+  assert.deepEqual(
+    next.runs.map((r) => r.id),
+    ['keep_1']
+  )
+  assert.ok(next.lastNotice?.includes('Đã dọn 2 phiên'))
+
+  await worker.deactivate()
+})

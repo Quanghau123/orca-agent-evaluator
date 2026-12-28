@@ -1961,6 +1961,30 @@ export function createWorker(deps: WorkerDeps = {}) {
       return buildAndSyncUi()
     })
 
+    orca.panels.handle('eval.deleteRuns', async ({ runIds }: { runIds: string[] }) => {
+      if (batchLockHeld && batchState.running) {
+        throw new Error(
+          'Đang chấm hàng loạt AI Judge. Vui lòng đợi hoàn tất hoặc bấm Dừng trước khi dọn phiên.'
+        )
+      }
+      const idSet = new Set(Array.isArray(runIds) ? runIds.filter((id) => typeof id === 'string') : [])
+      if (idSet.size === 0) {
+        lastNotice = 'Không có phiên nào được chọn để dọn.'
+        return buildAndSyncUi()
+      }
+      const runs = await readStoredRuns(orca)
+      const remaining = runs.filter((r) => !idSet.has(r.id))
+      const deletedCount = runs.length - remaining.length
+      if (deletedCount > 0) {
+        await saveStoredRuns(orca, remaining)
+        await syncCalibrationStore(orca, remaining)
+        lastNotice = `Đã dọn ${deletedCount} phiên đánh giá.`
+      } else {
+        lastNotice = 'Không tìm thấy phiên cần dọn.'
+      }
+      return buildAndSyncUi()
+    })
+
     orca.panels.handle('eval.clearAll', async () => {
       if (batchLockHeld && batchState.running) {
         batchState = { ...batchState, cancelRequested: true }

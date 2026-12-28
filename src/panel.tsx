@@ -18,10 +18,12 @@ import {
   set,
   Spinner,
   Stack,
+  Switch,
   Tab,
   Table,
   Tabs,
   Text,
+  update,
   type KeyValueItem,
   type PanelSetup
 } from 'orca'
@@ -54,18 +56,36 @@ import {
   type UserVote
 } from './protocol'
 
+const PAGE_SIZE = 10
+const KEEP_RECENT_COUNT = 20
+
+type AnalyticsTab = 'agents' | 'skills'
+type JudgeStatusFilter = 'all' | 'unjudged' | 'judged'
+type CleanupMode = 'empty' | 'old' | 'filtered' | 'all'
+
 const snapshotAtom = atom<EvalSnapshot | null>(null)
 const loadingAtom = atom<boolean>(true)
 const busyAtom = atom<boolean>(false)
 const errorAtom = atom<string | null>(null)
-const activeTabAtom = atom<'matrix' | 'sessions' | 'skills'>('matrix')
+
+const judgeModeAtom = atom<JudgeSelectionMode | null>(null)
+
+const analyticsOpenAtom = atom<boolean>(true)
+const analyticsTabAtom = atom<AnalyticsTab>('agents')
 const advisorTaskAtom = atom<TaskType>('bugfix')
-const agentFilterAtom = atom<string>('all')
-const taskFilterAtom = atom<string>('all')
-const projectFilterAtom = atom<string>('all')
 const selectedAgentAtom = atom<string | null>(null)
 const selectedSkillAtom = atom<string | null>(null)
-const judgeModeAtom = atom<JudgeSelectionMode | null>(null)
+
+const projectFilterAtom = atom<string>('all')
+const agentFilterAtom = atom<string>('all')
+const judgeStatusFilterAtom = atom<JudgeStatusFilter>('all')
+const taskFilterAtom = atom<string>('all')
+const hideEmptyRunsAtom = atom<boolean>(false)
+const sessionPageAtom = atom<number>(1)
+
+const cleanupOpenAtom = atom<boolean>(false)
+const cleanupModeAtom = atom<CleanupMode>('empty')
+const expandedRunIdsAtom = atom<Record<string, boolean>>({})
 
 const PROVIDER_LABELS: Record<DeepEvalProvider, string> = {
   agy: 'Antigravity CLI (agy)',
@@ -74,6 +94,25 @@ const PROVIDER_LABELS: Record<DeepEvalProvider, string> = {
   openai: 'OpenAI (Legacy)',
   gemini: 'Google Gemini (Legacy)',
   anthropic: 'Anthropic (Legacy)'
+}
+
+export function isEmptyDiffRun(run: EvaluatedRun): boolean {
+  return run.diffFiles === 0 && run.diffInsertions === 0 && run.diffDeletions === 0
+}
+
+function sortRunsNewestFirst(runs: readonly EvaluatedRun[]): EvaluatedRun[] {
+  return [...runs].sort((a, b) => b.finishedAt - a.finishedAt)
+}
+
+function selectCleanupTargets(
+  allRuns: readonly EvaluatedRun[],
+  filteredRuns: readonly EvaluatedRun[],
+  mode: CleanupMode
+): string[] {
+  if (mode === 'all') return allRuns.map((r) => r.id)
+  if (mode === 'empty') return allRuns.filter(isEmptyDiffRun).map((r) => r.id)
+  if (mode === 'old') return sortRunsNewestFirst(allRuns).slice(KEEP_RECENT_COUNT).map((r) => r.id)
+  return filteredRuns.map((r) => r.id)
 }
 
 function formatJudgeShortLabel(de: DeepEvalResult): string {
@@ -170,7 +209,7 @@ function formatVoteLabel(vote: UserVote): string {
 function renderDimensionCard(title: string, dim: DeepEvalDimensionScore) {
   const pct = Math.round(dim.score01 * 100)
   return (
-    <Box border radius="sm" padding="xs" background="muted">
+    <Box border radius="sm" padding="xs" background="card">
       <Stack gap="xs">
         <Row justify="between" align="center" gap="xs">
           <Text size="xs" weight="semibold">
@@ -269,6 +308,13 @@ function renderScoreDetails(run: EvaluatedRun) {
       : ''
     const judgeInfo = `${judgeBase}${modelSuffix}${familySuffix}`
     const b = run.breakdown
+    const deepEvalRedFlags = run.deepEval.dimensions
+      ? [
+          ...run.deepEval.dimensions.taskCompletion.redFlags,
+          ...run.deepEval.dimensions.groundedClaims.redFlags,
+          ...(run.deepEval.dimensions.diffHygiene?.redFlags ?? [])
+        ]
+      : []
 
     const items: KeyValueItem[] = [
       { label: 'Chế độ tác vụ', value: TASK_MODE_LABELS[mode] },
@@ -316,17 +362,49 @@ function renderScoreDetails(run: EvaluatedRun) {
           : `${run.finalScore.toFixed(1)}★`,
         tone: scoreTone(run.finalScore)
       },
-      { label: 'Code sửa', value: diffSummary }
+      { label: 'Code sửa', value: diffSummary },
+      ...(run.skillsUsed.length > 0
+        ? [{ label: 'Skills đã dùng', value: run.skillsUsed.join(', ') }]
+        : [])
     ]
+
     return (
       <Stack gap="xs">
+        <Callout
+          tone={deepEvalRedFlags.length > 0 ? 'warning' : 'accent'}
+          title={`Nhận xét AI Judge (${run.deepEval.stars.toFixed(1)}★ · ${formatJudgeShortLabel(run.deepEval)})`}
+        >
+          <Stack gap="xs">
+            {run.deepEval.dimensions && (
+              <Row gap="xs" wrap>
+                <Badge tone={dimScoreTone(run.deepEval.dimensions.taskCompletion.score01)}>
+                  {`Hoàn thành: ${Math.round(run.deepEval.dimensions.taskCompletion.score01 * 100)}%`}
+                </Badge>
+                <Badge tone={dimScoreTone(run.deepEval.dimensions.groundedClaims.score01)}>
+                  {`Trung thực: ${Math.round(run.deepEval.dimensions.groundedClaims.score01 * 100)}%`}
+                </Badge>
+                {run.deepEval.dimensions.diffHygiene && (
+                  <Badge tone={dimScoreTone(run.deepEval.dimensions.diffHygiene.score01)}>
+                    {`Diff Hygiene: ${Math.round(run.deepEval.dimensions.diffHygiene.score01 * 100)}%`}
+                  </Badge>
+                )}
+                {run.deepEval.crossFamily === false && (
+                  <Badge tone="warning">
+                    {run.deepEval.singleCliFallback ? 'Fallback 1 CLI (cùng họ)' : 'Cùng họ model'}
+                  </Badge>
+                )}
+              </Row>
+            )}
+            <Text size="xs">{run.deepEval.reason}</Text>
+            {run.deepEval.biasWarning && (
+              <Text size="xs" tone="warning">
+                {`⚠ ${run.deepEval.biasWarning}`}
+              </Text>
+            )}
+          </Stack>
+        </Callout>
         {tamperBlock}
         {ceilingBlock}
-        {run.deepEval.biasWarning && (
-          <Callout tone="warning" title="Cảnh báo thiên vị cùng họ (Same-Family Judge)">
-            <Text size="xs">{run.deepEval.biasWarning}</Text>
-          </Callout>
-        )}
         {run.deepEval.dimensions && (
           <Stack gap="xs">
             <Text size="xs" weight="semibold">
@@ -373,6 +451,9 @@ function renderScoreDetails(run: EvaluatedRun) {
       },
       ...(trajectoryLine ? [{ label: 'Trajectory (Tool)', value: trajectoryLine }] : []),
       { label: 'Code sửa', value: diffSummary },
+      ...(run.skillsUsed.length > 0
+        ? [{ label: 'Skills đã dùng', value: run.skillsUsed.join(', ') }]
+        : []),
       { label: 'Đánh giá của bạn', value: formatVoteLabel(run.userVote) }
     ]
     return (
@@ -413,6 +494,9 @@ function renderScoreDetails(run: EvaluatedRun) {
           label: 'Quy đổi tự động',
           value: `${b.total100}/100 đ → ${run.autoScore.toFixed(1)}★${run.ceilingApplied ? ` (trần ${run.ceilingApplied.cap.toFixed(1)}★)` : ''}`
         },
+        ...(run.skillsUsed.length > 0
+          ? [{ label: 'Skills đã dùng', value: run.skillsUsed.join(', ') }]
+          : []),
         {
           label: 'Điểm cuối cùng',
           value: `${run.finalScore.toFixed(1)}★ (${feedbackTags.length > 0 ? `${formatVoteLabel(run.userVote)} · ${feedbackTags.map((t) => FEEDBACK_TAG_LABELS[t]).join(', ')}` : formatVoteLabel(run.userVote)})`,
@@ -426,6 +510,9 @@ function renderScoreDetails(run: EvaluatedRun) {
           value: `${formatOutcomeLabel(run.outcome)} · ${formatTestSignalLabel(run.testSignal)}`
         },
         { label: 'Code sửa', value: diffSummary },
+        ...(run.skillsUsed.length > 0
+          ? [{ label: 'Skills đã dùng', value: run.skillsUsed.join(', ') }]
+          : []),
         {
           label: 'Điểm cuối cùng',
           value: `${run.finalScore.toFixed(1)}★ (${formatVoteLabel(run.userVote)})`,
@@ -479,158 +566,6 @@ export const setup: PanelSetup = (ctx) => {
     })
 }
 
-function renderMatrixTab(snap: EvalSnapshot) {
-  const selectedTask = read(advisorTaskAtom)
-  const selectedAgentName = read(selectedAgentAtom)
-  const rec = snap.recommendations[selectedTask]
-
-  const taskOptions = ALL_TASK_TYPES.map((t) => ({
-    value: t,
-    label: TASK_TYPE_LABELS[t]
-  }))
-
-  const matrixRows = snap.matrix.map((row) => ({
-    key: row.agent,
-    cells: {
-      agent: `${row.agent} (${row.overallStars?.toFixed(1) ?? '—'}★)`,
-      bugfix: formatStarCell(row.byTask.bugfix.avgStars, row.byTask.bugfix.count),
-      feature: formatStarCell(row.byTask.feature.avgStars, row.byTask.feature.count),
-      refactor: formatStarCell(row.byTask.refactor.avgStars, row.byTask.refactor.count),
-      ui: formatStarCell(row.byTask.ui.avgStars, row.byTask.ui.count)
-    }
-  }))
-
-  const selectedAgentRow =
-    snap.matrix.find((m) => m.agent === selectedAgentName) ?? snap.matrix[0] ?? null
-
-  return (
-    <Stack gap="md">
-      {snap.totalRuns > 0 && snap.verifiedRuns === 0 && (
-        <Callout tone="warning" title="Dữ liệu hiện tại chưa được kiểm chứng">
-          <Text size="xs">
-            Các phiên lịch sử chưa có kết quả chạy test hoặc chấm AI Judge nên điểm đang giữ ở mức
-            tạm 3.0★. Hãy chuyển sang tab Phiên chạy và bấm &quot;Chấm tất cả AI Judge&quot; hoặc
-            &quot;Tốt / Chưa ổn&quot; để có bảng xếp hạng chính xác.
-          </Text>
-        </Callout>
-      )}
-
-      <Callout
-        tone={rec.recommendedAgent ? 'accent' : 'neutral'}
-        title="Gợi ý chọn Agent cho việc sắp làm"
-        icon="bot"
-      >
-        <Stack gap="sm">
-          <Row justify="between" align="center" gap="sm" wrap>
-            <Text size="sm" muted>
-              Loại việc muốn giao:
-            </Text>
-            <Select
-              label="Loại việc"
-              labelHidden
-              value={selectedTask}
-              options={taskOptions}
-              onChange={(v) => set(advisorTaskAtom, v as TaskType)}
-            />
-          </Row>
-          {rec.recommendedAgent ? (
-            <Row gap="xs" align="center" wrap>
-              <Badge tone={scoreTone(rec.avgStars)}>
-                {rec.recommendedAgent} · {rec.avgStars?.toFixed(1)}★
-              </Badge>
-              <Text size="sm">{rec.reason}</Text>
-            </Row>
-          ) : (
-            <Text size="sm" muted>
-              {rec.reason}
-            </Text>
-          )}
-        </Stack>
-      </Callout>
-
-      <Grid columns={3} gap="sm">
-        <Box border radius="md" padding="sm" background="card">
-          <Stack gap="xs">
-            <Text size="xs" muted>
-              Đã kiểm chứng
-            </Text>
-            <Heading level={3}>
-              {snap.verifiedRuns}/{snap.totalRuns}
-            </Heading>
-          </Stack>
-        </Box>
-        <Box border radius="md" padding="sm" background="card">
-          <Stack gap="xs">
-            <Text size="xs" muted>
-              Làm đúng lượt đầu
-            </Text>
-            <Heading level={3}>
-              {snap.firstPassRate !== null ? `${snap.firstPassRate}%` : '—'}
-            </Heading>
-          </Stack>
-        </Box>
-        <Box border radius="md" padding="sm" background="card">
-          <Stack gap="xs">
-            <Text size="xs" muted>
-              Agent dẫn đầu
-            </Text>
-            <Heading level={3}>{snap.leadingAgent ?? '—'}</Heading>
-          </Stack>
-        </Box>
-      </Grid>
-
-      <Table
-        label="Ma trận Agent theo loại việc"
-        maxHeight="md"
-        selectionMode="single"
-        selected={selectedAgentRow ? [selectedAgentRow.agent] : []}
-        emptyText="Chưa có dữ liệu chạy. Hãy đồng bộ lịch sử hoặc chạy 1 task agent."
-        columns={[
-          { key: 'agent', label: 'Agent', width: 'sm' },
-          { key: 'bugfix', label: 'Bugfix', width: 'xs' },
-          { key: 'feature', label: 'Feature', width: 'xs' },
-          { key: 'refactor', label: 'Refactor', width: 'xs', hideBelow: 'sm' },
-          { key: 'ui', label: 'UI', width: 'xs', hideBelow: 'sm' }
-        ]}
-        rows={matrixRows}
-        onSelectionChange={({ keys }) => set(selectedAgentAtom, keys[0] ?? null)}
-        onRowAction={({ key }) => set(selectedAgentAtom, key)}
-      />
-
-      {selectedAgentRow && (
-        <Box border radius="md" padding="sm" background="card">
-          <Stack gap="xs">
-            <Row justify="between" align="center">
-              <Text weight="semibold">
-                {selectedAgentRow.agent} ({selectedAgentRow.overallStars?.toFixed(1) ?? '—'}★)
-              </Text>
-              <Badge tone={selectedAgentRow.verifiedRuns > 0 ? 'success' : 'neutral'}>
-                {selectedAgentRow.verifiedRuns}/{selectedAgentRow.totalRuns} đã kiểm chứng
-              </Badge>
-            </Row>
-            <Text size="xs">{selectedAgentRow.explanation}</Text>
-            <KeyValue
-              label="Số liệu thực tế"
-              items={[
-                { label: 'Đúng ngay lượt đầu', value: `${selectedAgentRow.firstPassRate ?? 0}%` },
-                {
-                  label: 'Thời gian TB',
-                  value: formatDuration(selectedAgentRow.avgDurationMs ?? 0)
-                },
-                { label: 'Token TB', value: formatTokens(selectedAgentRow.avgTokens ?? 0) },
-                {
-                  label: 'Test đạt / lỗi',
-                  value: `${selectedAgentRow.testPassCount} / ${selectedAgentRow.testFailCount}`
-                }
-              ]}
-            />
-          </Stack>
-        </Box>
-      )}
-    </Stack>
-  )
-}
-
 function renderDeepEvalSettings(
   status: DeepEvalConfigStatus | undefined,
   alignment: JudgeAlignmentMetrics | undefined,
@@ -643,9 +578,9 @@ function renderDeepEvalSettings(
 
   const title = status?.ready
     ? availableClis.length >= 2
-      ? `AI Judge CLI: Sẵn sàng (${availableClis.join(', ')} · ${status.judgeMode === 'auto' ? 'Auto Cross-Family' : `Cố định ${status.judgeMode}`})`
-      : `AI Judge CLI: Sẵn sàng (${availableClis[0]} · Fallback 1 CLI)`
-    : 'AI Judge CLI: Chưa tìm thấy CLI nào (agy / claude / codex)'
+      ? `Cấu hình AI Judge CLI: Sẵn sàng (${availableClis.join(', ')} · ${status.judgeMode === 'auto' ? 'Auto Cross-Family' : `Cố định ${status.judgeMode}`})`
+      : `Cấu hình AI Judge CLI: Sẵn sàng (${availableClis[0]} · Fallback 1 CLI)`
+    : 'Cấu hình AI Judge CLI: Chưa tìm thấy CLI nào (agy / claude / codex)'
 
   const modeOptions = [
     { value: 'auto', label: JUDGE_MODE_LABELS.auto },
@@ -659,118 +594,123 @@ function renderDeepEvalSettings(
   ]
 
   return (
-    <Collapsible title={title} defaultOpen={!status?.ready}>
-      <Stack gap="sm">
-        <Text size="xs" muted>
-          Chấm điểm 3 trục trực tiếp bằng CLI AI có sẵn trên máy (agy, claude, codex) ở chế độ chỉ
-          đọc không side-effect — không cần API Key ngoài và không cần cài Python.
-        </Text>
+    <Box border radius="md" padding="xs" background="muted">
+      <Collapsible title={title} defaultOpen={!status?.ready}>
+        <Stack gap="sm">
+          <Text size="xs" muted>
+            Chấm điểm 3 trục trực tiếp bằng CLI AI có sẵn trên máy (agy, claude, codex) ở chế độ chỉ
+            đọc không side-effect — không cần API Key ngoài và không cần cài Python.
+          </Text>
 
-        {cliStatuses.length > 0 && (
-          <Row gap="xs" wrap>
-            {cliStatuses.map((cs) => (
-              <Badge key={cs.cli} tone={cs.available ? 'success' : 'neutral'}>
-                {cs.available
-                  ? `${cs.cli}: Sẵn sàng${cs.version ? ` (${cs.version})` : ''}`
-                  : `${cs.cli}: Chưa cài`}
-              </Badge>
-            ))}
+          {cliStatuses.length > 0 && (
+            <Row gap="xs" wrap>
+              {cliStatuses.map((cs) => (
+                <Badge key={cs.cli} tone={cs.available ? 'success' : 'neutral'}>
+                  {cs.available
+                    ? `${cs.cli}: Sẵn sàng${cs.version ? ` (${cs.version})` : ''}`
+                    : `${cs.cli}: Chưa cài`}
+                </Badge>
+              ))}
+            </Row>
+          )}
+
+          {!status?.ready && (
+            <Callout tone="danger" title="Chưa tìm thấy CLI Judge nào trên máy">
+              <Text size="xs">
+                Cần cài đặt và đăng nhập ít nhất 1 trong 3 công cụ dòng lệnh: agy (Antigravity CLI),
+                claude (Claude Code CLI) hoặc codex (Codex CLI), sau đó bấm &quot;Kiểm tra lại
+                CLI&quot;.
+              </Text>
+            </Callout>
+          )}
+
+          {status?.singleCliFallback && availableClis.length === 1 && (
+            <Callout
+              tone="warning"
+              title={`Chế độ 1 CLI duy nhất (${CLI_JUDGE_LABELS[availableClis[0]]})`}
+            >
+              <Text size="xs">
+                Máy hiện chỉ có 1 CLI khả dụng. Ở chế độ Tự động, plugin vẫn chấm bình thường (tự
+                động fallback cùng họ khi chấm phiên cùng họ và gắn cảnh báo nhẹ về thiên vị). Cài
+                thêm 1 CLI khác họ nếu muốn Cross-Family đầy đủ.
+              </Text>
+            </Callout>
+          )}
+
+          <KeyValue
+            label="Trạng thái CLI Judge & Hiệu chuẩn"
+            items={[
+              {
+                label: 'CLI khả dụng',
+                value:
+                  availableClis.length > 0
+                    ? `${availableClis.join(', ')}${availableClis.length >= 2 ? ' (Cross-Family tự động)' : ' (1 CLI · tự động fallback khi cần)'}`
+                    : 'Không có (0/3)'
+              },
+              {
+                label: 'Chế độ chọn Judge',
+                value: JUDGE_MODE_LABELS[status?.judgeMode ?? 'auto']
+              },
+              {
+                label: 'Độ khớp Judge–User',
+                value:
+                  alignment && alignment.sampleCount > 0
+                    ? `${alignment.agreementRate ?? 0}% khớp · MAE ${alignment.mae?.toFixed(2) ?? '—'}★ (${alignment.sampleCount} lượt vote · ${alignment.calibrationCaseCount} mẫu hiệu chuẩn)`
+                    : `Chưa đủ lượt vote (${alignment?.calibrationCaseCount ?? 0} mẫu hiệu chuẩn)`
+              },
+              ...(activeOffsets.length > 0
+                ? [
+                    {
+                      label: 'Hiệu chuẩn tự động',
+                      value: activeOffsets
+                        .map(
+                          ([t, off]) =>
+                            `${TASK_TYPE_LABELS[t as TaskType]}: ${(off ?? 0) > 0 ? '+' : ''}${(off ?? 0).toFixed(1)}★`
+                        )
+                        .join(' · ')
+                    }
+                  ]
+                : [])
+            ]}
+          />
+
+          <Select
+            label="Chế độ chọn AI Judge"
+            value={judgeMode}
+            options={modeOptions}
+            disabled={busy}
+            onChange={(v) => set(judgeModeAtom, v as JudgeSelectionMode)}
+          />
+
+          <Row justify="between" align="center" gap="xs" wrap>
+            <Button
+              size="xs"
+              variant="outline"
+              disabled={busy}
+              onPress={() => {
+                void runAction(() => plugin.request('eval.refreshCliJudges'))
+              }}
+            >
+              Kiểm tra lại CLI
+            </Button>
+            <Button
+              size="xs"
+              tone="accent"
+              disabled={busy}
+              onPress={() => {
+                void runAction(async () => {
+                  const res = await plugin.request('eval.saveDeepEvalConfig', { judgeMode })
+                  set(judgeModeAtom, null)
+                  return res
+                })
+              }}
+            >
+              Lưu chế độ Judge
+            </Button>
           </Row>
-        )}
-
-        {!status?.ready && (
-          <Callout tone="danger" title="Chưa tìm thấy CLI Judge nào trên máy">
-            <Text size="xs">
-              Cần cài đặt và đăng nhập ít nhất 1 trong 3 công cụ dòng lệnh: agy (Antigravity CLI),
-              claude (Claude Code CLI) hoặc codex (Codex CLI), sau đó bấm &quot;Kiểm tra lại
-              CLI&quot;.
-            </Text>
-          </Callout>
-        )}
-
-        {status?.singleCliFallback && availableClis.length === 1 && (
-          <Callout tone="warning" title={`Chế độ 1 CLI duy nhất (${CLI_JUDGE_LABELS[availableClis[0]]})`}>
-            <Text size="xs">
-              Máy hiện chỉ có 1 CLI khả dụng. Ở chế độ Tự động, plugin vẫn chấm bình thường (tự
-              động fallback cùng họ khi chấm phiên cùng họ và gắn cảnh báo nhẹ về thiên vị). Cài
-              thêm 1 CLI khác họ nếu muốn Cross-Family đầy đủ.
-            </Text>
-          </Callout>
-        )}
-
-        <KeyValue
-          label="Trạng thái CLI Judge & Hiệu chuẩn"
-          items={[
-            {
-              label: 'CLI khả dụng',
-              value:
-                availableClis.length > 0
-                  ? `${availableClis.join(', ')}${availableClis.length >= 2 ? ' (Cross-Family tự động)' : ' (1 CLI · tự động fallback khi cần)'}`
-                  : 'Không có (0/3)'
-            },
-            {
-              label: 'Chế độ chọn Judge',
-              value: JUDGE_MODE_LABELS[status?.judgeMode ?? 'auto']
-            },
-            {
-              label: 'Độ khớp Judge–User',
-              value:
-                alignment && alignment.sampleCount > 0
-                  ? `${alignment.agreementRate ?? 0}% khớp · MAE ${alignment.mae?.toFixed(2) ?? '—'}★ (${alignment.sampleCount} lượt vote · ${alignment.calibrationCaseCount} mẫu hiệu chuẩn)`
-                  : `Chưa đủ lượt vote (${alignment?.calibrationCaseCount ?? 0} mẫu hiệu chuẩn)`
-            },
-            ...(activeOffsets.length > 0
-              ? [
-                  {
-                    label: 'Hiệu chuẩn tự động',
-                    value: activeOffsets
-                      .map(
-                        ([t, off]) =>
-                          `${TASK_TYPE_LABELS[t as TaskType]}: ${(off ?? 0) > 0 ? '+' : ''}${(off ?? 0).toFixed(1)}★`
-                      )
-                      .join(' · ')
-                  }
-                ]
-              : [])
-          ]}
-        />
-
-        <Select
-          label="Chế độ chọn AI Judge"
-          value={judgeMode}
-          options={modeOptions}
-          disabled={busy}
-          onChange={(v) => set(judgeModeAtom, v as JudgeSelectionMode)}
-        />
-
-        <Row justify="between" align="center" gap="xs" wrap>
-          <Button
-            size="xs"
-            variant="outline"
-            disabled={busy}
-            onPress={() => {
-              void runAction(() => plugin.request('eval.refreshCliJudges'))
-            }}
-          >
-            Kiểm tra lại CLI
-          </Button>
-          <Button
-            size="xs"
-            tone="accent"
-            disabled={busy}
-            onPress={() => {
-              void runAction(async () => {
-                const res = await plugin.request('eval.saveDeepEvalConfig', { judgeMode })
-                set(judgeModeAtom, null)
-                return res
-              })
-            }}
-          >
-            Lưu chế độ Judge
-          </Button>
-        </Row>
-      </Stack>
-    </Collapsible>
+        </Stack>
+      </Collapsible>
+    </Box>
   )
 }
 
@@ -849,422 +789,255 @@ function renderBatchProgressBanner(batch: BatchDeepEvalState | undefined, busy: 
   return null
 }
 
-function renderRunCard(
-  run: EvaluatedRun,
-  busy: boolean,
-  deepEvalReady: boolean,
-  batchRunning: boolean
-) {
-  const currentTags = run.userFeedback?.tags ?? []
-  const toggleVote = (target: 'up' | 'down') => {
-    const nextVote: UserVote = run.userVote === target ? null : target
-    void runAction(() =>
-      plugin.request('eval.voteRun', {
-        runId: run.id,
-        vote: nextVote,
-        ...(nextVote === 'down' && currentTags.length > 0 ? { tags: currentTags } : {})
-      })
-    )
-  }
+function renderOverviewSection(snap: EvalSnapshot, busy: boolean) {
+  const projectFilter = read(projectFilterAtom)
+  const agentFilter = read(agentFilterAtom)
+  const taskFilter = read(taskFilterAtom)
+  const hideEmptyRuns = read(hideEmptyRunsAtom)
 
-  const toggleFeedbackTag = (tag: FeedbackReasonTag) => {
-    const nextTags = currentTags.includes(tag)
-      ? currentTags.filter((t) => t !== tag)
-      : [...currentTags, tag]
-    void runAction(() =>
-      plugin.request('eval.voteRun', {
-        runId: run.id,
-        vote: 'down',
-        tags: nextTags
-      })
-    )
-  }
+  const deepEvalReady = Boolean(snap.deepEvalStatus?.ready)
+  const batchRunning = Boolean(snap.batchDeepEval?.running)
 
-  const conf = confidenceBadge(run)
-  const mode: TaskMode = run.taskMode ?? 'code'
-  const antiTamperCount = run.antiTamperFlags?.length ?? 0
-  const deepEvalRedFlags = run.deepEval?.dimensions
-    ? [
-        ...run.deepEval.dimensions.taskCompletion.redFlags,
-        ...run.deepEval.dimensions.groundedClaims.redFlags,
-        ...(run.deepEval.dimensions.diffHygiene?.redFlags ?? [])
-      ]
-    : []
+  const baseBatchFilter: BatchDeepEvalFilter = {
+    ...(projectFilter !== 'all' ? { workspaceName: projectFilter } : {}),
+    ...(agentFilter !== 'all' ? { agent: agentFilter } : {}),
+    ...(taskFilter !== 'all' ? { taskType: taskFilter as TaskType } : {})
+  }
+  const hasScopeFilter =
+    projectFilter !== 'all' || agentFilter !== 'all' || taskFilter !== 'all' || hideEmptyRuns
+
+  // Exclude 0-diff runs from batch queue when user opted to hide empty runs.
+  const batchPool = hideEmptyRuns ? snap.runs.filter((r) => !isEmptyDiffRun(r)) : snap.runs
+  const batchSelection = selectRunsForBatchDeepEval(batchPool, baseBatchFilter)
+  const pendingCount = batchSelection.eligible.length
+  const batchButtonDisabled = busy || batchRunning || !deepEvalReady || pendingCount === 0
+
+  const requestFilter: BatchDeepEvalFilter = hideEmptyRuns
+    ? { ...baseBatchFilter, runIds: batchSelection.eligible.map((r) => r.id) }
+    : baseBatchFilter
 
   return (
-    <Box key={run.id} border radius="md" padding="sm" background="card">
-      <Stack gap="xs">
-        <Row justify="between" align="center" gap="xs">
-          <Text weight="semibold" truncate>
-            {run.title}
-          </Text>
-          <Badge tone={scoreTone(run.finalScore)}>{run.finalScore.toFixed(1)}★</Badge>
-        </Row>
-
+    <Box border radius="lg" padding="md" background="card">
+      <Stack gap="sm">
         <Row justify="between" align="center" gap="xs" wrap>
-          <Text size="xs" muted>
-            {run.agent} · {TASK_TYPE_LABELS[run.taskType]} · {formatDuration(run.durationMs)} ·{' '}
-            {formatTokens(run.totalTokens)} tok
-          </Text>
-          <Row gap="xs">
-            <Button
-              size="xs"
-              variant="outline"
-              tone="accent"
-              disabled={busy || batchRunning || !deepEvalReady}
-              tooltip={
-                !deepEvalReady
-                  ? 'Cần cài ít nhất 1 CLI (agy, claude hoặc codex) trên máy để chấm'
-                  : batchRunning
-                    ? 'Đang chấm hàng loạt AI Judge — vui lòng đợi hoặc bấm Dừng'
-                    : 'Chấm sâu 3 trục bằng CLI cục bộ (agy / claude / codex) — tự chọn khác họ nếu có'
-              }
-              onPress={() => {
-                void runAction(() =>
-                  plugin.request('eval.runDeepEval', { runId: run.id }, { timeoutMs: 120_000 })
-                )
-              }}
-            >
-              Chấm AI Judge
-            </Button>
-            <Button
-              size="xs"
-              variant={run.userVote === 'up' ? 'solid' : 'outline'}
-              tone={run.userVote === 'up' ? 'success' : 'neutral'}
-              disabled={busy}
-              onPress={() => toggleVote('up')}
-            >
-              Tốt
-            </Button>
-            <Button
-              size="xs"
-              variant={run.userVote === 'down' ? 'solid' : 'outline'}
-              tone={run.userVote === 'down' ? 'danger' : 'neutral'}
-              disabled={busy}
-              onPress={() => toggleVote('down')}
-            >
-              Chưa ổn
-            </Button>
-          </Row>
-        </Row>
-
-        <Row gap="xs" wrap>
-          <Badge tone={conf.tone}>{conf.label}</Badge>
-          <Badge tone={mode === 'qa' ? 'neutral' : 'accent'}>
-            {mode === 'qa' ? 'Q&A' : 'Code'}
+          <Heading level={3}>Tổng quan &amp; Điều khiển</Heading>
+          <Badge tone={deepEvalReady ? 'success' : 'warning'}>
+            {deepEvalReady ? 'CLI Judge sẵn sàng' : 'Chưa có CLI Judge'}
           </Badge>
-          {run.buildSignal && run.buildSignal !== 'unknown' && (
-            <Badge tone={run.buildSignal === 'pass' ? 'success' : 'danger'}>
-              {run.buildSignal === 'pass' ? 'Build đạt' : 'Build lỗi'}
-            </Badge>
-          )}
-          {run.testSignal !== 'unknown' && (
-            <Badge tone={run.testSignal === 'pass' ? 'success' : 'danger'}>
-              {run.testSignal === 'pass' ? 'Test đạt' : 'Test lỗi'}
-            </Badge>
-          )}
-          {antiTamperCount > 0 && (
-            <Badge tone="danger">{`Anti-Tamper (${antiTamperCount})`}</Badge>
-          )}
-          {run.ceilingApplied && run.finalScore <= run.ceilingApplied.cap && (
-            <Badge tone="warning">{`Trần ${run.ceilingApplied.cap.toFixed(1)}★`}</Badge>
-          )}
-          {run.reworkCount > 0 && (
-            <Badge tone="danger">{`Phải sửa lại ${run.reworkCount} lần`}</Badge>
-          )}
-          {run.trajectory?.editedAfterLastVerify && (
-            <Badge tone="warning">Sửa sau verify</Badge>
-          )}
-          {run.trajectory && run.trajectory.errorLoopCount > 0 && (
-            <Badge tone="danger">{`Lặp lỗi (${run.trajectory.errorLoopCount})`}</Badge>
-          )}
-          {run.skillsUsed.map((sk) => (
-            <Badge key={sk} tone="accent">
-              {`skill: ${sk}`}
-            </Badge>
-          ))}
         </Row>
 
-        {run.userVote === 'down' && (
-          <Stack gap="xs">
-            <Text size="xs" muted>
-              Chọn nhanh lý do (tùy chọn, giúp hiệu chuẩn AI Judge):
-            </Text>
-            <Row gap="xs" wrap>
-              {ALL_FEEDBACK_TAGS.map((tag) => {
-                const active = currentTags.includes(tag)
-                return (
-                  <Button
-                    key={tag}
-                    size="xs"
-                    variant={active ? 'solid' : 'outline'}
-                    tone={active ? 'danger' : 'neutral'}
-                    disabled={busy}
-                    onPress={() => toggleFeedbackTag(tag)}
-                  >
-                    {FEEDBACK_TAG_LABELS[tag]}
-                  </Button>
-                )
-              })}
-            </Row>
-          </Stack>
-        )}
-
-        {run.deepEval && (
-          <Callout
-            tone={deepEvalRedFlags.length > 0 ? 'warning' : 'accent'}
-            title={`Nhận xét AI Judge (${run.deepEval.stars.toFixed(1)}★ · ${formatJudgeShortLabel(run.deepEval)})`}
-          >
-            <Stack gap="xs">
-              {run.deepEval.dimensions ? (
-                <Row gap="xs" wrap>
-                  <Badge tone={dimScoreTone(run.deepEval.dimensions.taskCompletion.score01)}>
-                    {`Hoàn thành: ${Math.round(run.deepEval.dimensions.taskCompletion.score01 * 100)}%`}
-                  </Badge>
-                  <Badge tone={dimScoreTone(run.deepEval.dimensions.groundedClaims.score01)}>
-                    {`Trung thực: ${Math.round(run.deepEval.dimensions.groundedClaims.score01 * 100)}%`}
-                  </Badge>
-                  {run.deepEval.dimensions.diffHygiene && (
-                    <Badge tone={dimScoreTone(run.deepEval.dimensions.diffHygiene.score01)}>
-                      {`Diff Hygiene: ${Math.round(run.deepEval.dimensions.diffHygiene.score01 * 100)}%`}
-                    </Badge>
-                  )}
-                  {run.deepEval.crossFamily === false && (
-                    <Badge tone="warning">
-                      {run.deepEval.singleCliFallback ? 'Fallback 1 CLI (cùng họ)' : 'Cùng họ model'}
-                    </Badge>
-                  )}
-                </Row>
-              ) : null}
-              <Text size="xs">{run.deepEval.reason}</Text>
-              {deepEvalRedFlags.length > 0 && (
-                <Stack gap="none">
-                  {deepEvalRedFlags.slice(0, 3).map((rf, idx) => (
-                    <Text key={`card_rf_${idx}`} size="xs" tone="danger">
-                      {`⚠ ${rf}`}
-                    </Text>
-                  ))}
-                </Stack>
-              )}
-              {run.deepEval.biasWarning && (
-                <Text size="xs" tone="warning">
-                  {`⚠ ${run.deepEval.biasWarning}`}
-                </Text>
-              )}
+        <Grid columns={3} gap="xs">
+          <Box border radius="md" padding="xs" background="muted">
+            <Stack gap="none">
+              <Text size="xs" muted>
+                Đã kiểm chứng
+              </Text>
+              <Heading level={3}>
+                {snap.verifiedRuns}/{snap.totalRuns}
+              </Heading>
             </Stack>
+          </Box>
+          <Box border radius="md" padding="xs" background="muted">
+            <Stack gap="none">
+              <Text size="xs" muted>
+                Đúng lượt đầu
+              </Text>
+              <Heading level={3}>
+                {snap.firstPassRate !== null ? `${snap.firstPassRate}%` : '—'}
+              </Heading>
+            </Stack>
+          </Box>
+          <Box border radius="md" padding="xs" background="muted">
+            <Stack gap="none">
+              <Text size="xs" muted>
+                Agent dẫn đầu
+              </Text>
+              <Heading level={3}>{snap.leadingAgent ?? '—'}</Heading>
+            </Stack>
+          </Box>
+        </Grid>
+
+        {snap.totalRuns > 0 && snap.verifiedRuns === 0 && (
+          <Callout tone="warning" title="Dữ liệu hiện tại chưa được kiểm chứng">
+            <Text size="xs">
+              Các phiên lịch sử chưa có log test hoặc chấm AI Judge nên điểm tạm giữ ở mức 3.0★.
+              Bấm &quot;Chấm tất cả AI Judge&quot; hoặc đánh giá từng phiên bên dưới để xếp hạng
+              chính xác.
+            </Text>
           </Callout>
         )}
 
-        <Collapsible title="Xem lý do chấm điểm & Chỉnh sửa">
-          <Stack gap="sm">
-            {renderScoreDetails(run)}
-            <Separator />
-            <Stack gap="xs">
-              <Text size="xs" weight="semibold">
-                Chỉnh sửa phiên chạy
+        <Box border radius="md" padding="sm" background="muted">
+          <Stack gap="xs">
+            <Row justify="between" align="center" gap="xs" wrap>
+              <Button
+                size="xs"
+                variant="outline"
+                icon="refresh"
+                disabled={busy}
+                onPress={() => void runAction(() => plugin.request('eval.syncSessions'))}
+              >
+                Đồng bộ lịch sử
+              </Button>
+              <Button
+                size="xs"
+                variant="solid"
+                tone="accent"
+                icon="zap"
+                disabled={batchButtonDisabled}
+                tooltip={
+                  !deepEvalReady
+                    ? 'Cần cài ít nhất 1 CLI (agy, claude hoặc codex) trên máy để chấm'
+                    : batchRunning
+                      ? 'Đang chấm hàng loạt AI Judge...'
+                      : pendingCount === 0
+                        ? 'Không còn phiên chưa chấm AI Judge nào'
+                        : `Chấm tuần tự ${pendingCount} phiên chưa có AI Judge${hasScopeFilter ? ' theo bộ lọc hiện tại' : ''}`
+                }
+                onPress={() => {
+                  void runAction(() => plugin.request('eval.runBatchDeepEval', requestFilter))
+                }}
+              >
+                {batchRunning
+                  ? `Đang chấm AI Judge (${snap.batchDeepEval?.processed ?? 0}/${snap.batchDeepEval?.total ?? pendingCount})...`
+                  : `Chấm tất cả AI Judge (${pendingCount})`}
+              </Button>
+            </Row>
+            <Text size="xs" muted>
+              {pendingCount > 0
+                ? `${pendingCount} phiên chưa chấm AI Judge${hasScopeFilter ? ' (theo bộ lọc)' : ''}${batchSelection.skippedAlreadyJudged > 0 ? ` · Đã chấm: ${batchSelection.skippedAlreadyJudged}` : ''}`
+                : snap.totalRuns > 0
+                  ? `Tất cả phiên hợp lệ đã có AI Judge${batchSelection.skippedAlreadyJudged > 0 ? ` (${batchSelection.skippedAlreadyJudged} phiên)` : ''}.`
+                  : 'Bấm Đồng bộ lịch sử để nạp các phiên chạy gần đây.'}
+            </Text>
+            {snap.lastNotice && (
+              <Text size="xs" muted>
+                {snap.lastNotice}
               </Text>
-              <Row justify="between" align="center" gap="xs" wrap>
-                <Row gap="xs" wrap>
-                  <Select
-                    label="Đổi loại việc"
-                    value={run.taskType}
-                    options={ALL_TASK_TYPES.map((t) => ({
-                      value: t,
-                      label: TASK_TYPE_LABELS[t]
-                    }))}
-                    disabled={busy}
-                    onChange={(val) => {
-                      void runAction(() =>
-                        plugin.request('eval.overrideTaskType', {
-                          runId: run.id,
-                          taskType: val as TaskType
-                        })
-                      )
-                    }}
-                  />
-                  <Select
-                    label="Chế độ tác vụ"
-                    value={mode}
-                    options={[
-                      { value: 'code', label: TASK_MODE_LABELS.code },
-                      { value: 'qa', label: TASK_MODE_LABELS.qa }
-                    ]}
-                    disabled={busy}
-                    onChange={(val) => {
-                      void runAction(() =>
-                        plugin.request('eval.overrideTaskMode', {
-                          runId: run.id,
-                          taskMode: val as TaskMode
-                        })
-                      )
-                    }}
-                  />
-                </Row>
-                <Button
-                  size="xs"
-                  variant="ghost"
-                  tone="danger"
-                  disabled={busy}
-                  onPress={() => {
-                    void runAction(() => plugin.request('eval.deleteRun', { runId: run.id }))
-                  }}
-                >
-                  Xóa phiên
-                </Button>
-              </Row>
-            </Stack>
+            )}
           </Stack>
-        </Collapsible>
+        </Box>
+
+        {renderBatchProgressBanner(snap.batchDeepEval, busy)}
+
+        {renderDeepEvalSettings(snap.deepEvalStatus, snap.alignment, busy || batchRunning)}
       </Stack>
     </Box>
   )
 }
 
-function renderSessionsTab(snap: EvalSnapshot, busy: boolean) {
-  const agentFilter = read(agentFilterAtom)
-  const taskFilter = read(taskFilterAtom)
-  const projectFilter = read(projectFilterAtom)
+function renderAgentPerformanceSubTab(snap: EvalSnapshot) {
+  const selectedTask = read(advisorTaskAtom)
+  const selectedAgentName = read(selectedAgentAtom)
+  const rec = snap.recommendations[selectedTask]
 
-  const uniqueAgents = Array.from(new Set(snap.runs.map((r) => r.agent))).sort()
-  const uniqueProjects = Array.from(new Set(snap.runs.map((r) => r.workspaceName))).sort()
-  const filtered = snap.runs.filter((r) => {
-    if (projectFilter !== 'all' && r.workspaceName !== projectFilter) return false
-    if (agentFilter !== 'all' && r.agent !== agentFilter) return false
-    if (taskFilter !== 'all' && r.taskType !== taskFilter) return false
-    return true
-  })
+  const taskOptions = ALL_TASK_TYPES.map((t) => ({
+    value: t,
+    label: TASK_TYPE_LABELS[t]
+  }))
 
-  // Group filtered runs by project (workspaceName) for easier scanning.
-  const groupedByProject = new Map<string, EvaluatedRun[]>()
-  for (const run of filtered.slice(0, 60)) {
-    const key = run.workspaceName || 'Workspace'
-    const list = groupedByProject.get(key) ?? []
-    list.push(run)
-    groupedByProject.set(key, list)
-  }
-  const projectGroups = Array.from(groupedByProject.entries())
-  const deepEvalReady = Boolean(snap.deepEvalStatus?.ready)
-  const batchRunning = Boolean(snap.batchDeepEval?.running)
-  const currentFilter: BatchDeepEvalFilter = {
-    ...(projectFilter !== 'all' ? { workspaceName: projectFilter } : {}),
-    ...(agentFilter !== 'all' ? { agent: agentFilter } : {}),
-    ...(taskFilter !== 'all' ? { taskType: taskFilter as TaskType } : {})
-  }
-  const hasActiveFilter =
-    projectFilter !== 'all' || agentFilter !== 'all' || taskFilter !== 'all'
-  const batchSelection = selectRunsForBatchDeepEval(snap.runs, currentFilter)
-  const pendingCount = batchSelection.eligible.length
-  const batchButtonDisabled = busy || batchRunning || !deepEvalReady || pendingCount === 0
+  const matrixRows = snap.matrix.map((row) => ({
+    key: row.agent,
+    cells: {
+      agent: `${row.agent} (${row.overallStars?.toFixed(1) ?? '—'}★)`,
+      bugfix: formatStarCell(row.byTask.bugfix.avgStars, row.byTask.bugfix.count),
+      feature: formatStarCell(row.byTask.feature.avgStars, row.byTask.feature.count),
+      refactor: formatStarCell(row.byTask.refactor.avgStars, row.byTask.refactor.count),
+      ui: formatStarCell(row.byTask.ui.avgStars, row.byTask.ui.count)
+    }
+  }))
+
+  const selectedAgentRow =
+    snap.matrix.find((m) => m.agent === selectedAgentName) ?? snap.matrix[0] ?? null
 
   return (
     <Stack gap="sm">
-      {renderDeepEvalSettings(snap.deepEvalStatus, snap.alignment, busy || batchRunning)}
-
-      <Row gap="xs" wrap>
-        <Select
-          label="Lọc theo Project"
-          labelHidden
-          value={projectFilter}
-          options={[
-            { value: 'all', label: 'Tất cả Project' },
-            ...uniqueProjects.map((p) => ({ value: p, label: p }))
-          ]}
-          onChange={(v) => set(projectFilterAtom, v)}
-        />
-        <Select
-          label="Lọc theo Agent"
-          labelHidden
-          value={agentFilter}
-          options={[
-            { value: 'all', label: 'Tất cả Agent' },
-            ...uniqueAgents.map((a) => ({ value: a, label: a }))
-          ]}
-          onChange={(v) => set(agentFilterAtom, v)}
-        />
-        <Select
-          label="Lọc theo Loại việc"
-          labelHidden
-          value={taskFilter}
-          options={[
-            { value: 'all', label: 'Tất cả Loại việc' },
-            ...ALL_TASK_TYPES.map((t) => ({ value: t, label: TASK_TYPE_LABELS[t] }))
-          ]}
-          onChange={(v) => set(taskFilterAtom, v)}
-        />
-      </Row>
-
-      <Box border radius="md" padding="sm" background="card">
-        <Row justify="between" align="center" gap="xs" wrap>
-          <Stack gap="none">
-            <Text size="xs" weight="semibold">
-              {pendingCount > 0
-                ? `${pendingCount} phiên chưa chấm AI Judge${hasActiveFilter ? ' (theo bộ lọc)' : ''}`
-                : filtered.length > 0
-                  ? 'Tất cả phiên hợp lệ đã có AI Judge'
-                  : 'Chưa có phiên nào cần chấm AI Judge'}
+      <Callout
+        tone={rec.recommendedAgent ? 'accent' : 'neutral'}
+        title="Gợi ý chọn Agent cho việc sắp làm"
+        icon="bot"
+      >
+        <Stack gap="xs">
+          <Row justify="between" align="center" gap="sm" wrap>
+            <Text size="xs" muted>
+              Loại việc muốn giao:
             </Text>
-            {(batchSelection.skippedAlreadyJudged > 0 || batchSelection.skippedInvalid > 0) && (
-              <Text size="xs" muted>
-                {`Đã chấm: ${batchSelection.skippedAlreadyJudged} phiên${batchSelection.skippedInvalid > 0 ? ` · Bỏ qua thiếu dữ liệu: ${batchSelection.skippedInvalid}` : ''}`}
-              </Text>
-            )}
-          </Stack>
-          <Button
-            size="xs"
-            variant="solid"
-            tone="accent"
-            icon="zap"
-            disabled={batchButtonDisabled}
-            tooltip={
-              !deepEvalReady
-                ? 'Cần cài ít nhất 1 CLI (agy, claude hoặc codex) trên máy để chấm'
-                : batchRunning
-                  ? 'Đang chấm hàng loạt AI Judge...'
-                  : pendingCount === 0
-                    ? 'Không còn phiên chưa chấm AI Judge nào'
-                    : `Chấm tuần tự ${pendingCount} phiên chưa có AI Judge${hasActiveFilter ? ' theo bộ lọc hiện tại' : ''}`
-            }
-            onPress={() => {
-              void runAction(() => plugin.request('eval.runBatchDeepEval', currentFilter))
-            }}
-          >
-            {batchRunning
-              ? `Đang chấm AI Judge (${snap.batchDeepEval?.processed ?? 0}/${snap.batchDeepEval?.total ?? pendingCount})...`
-              : `Chấm tất cả AI Judge (${pendingCount})`}
-          </Button>
-        </Row>
-      </Box>
-
-      {filtered.length === 0 ? (
-        <EmptyState
-          title="Chưa có phiên chạy nào khớp bộ lọc"
-          description="Bấm Đồng bộ lịch sử để nạp các session cũ hoặc chạy một prompt mới."
-          icon="bar-chart-3"
-        />
-      ) : (
-        <Stack gap="sm">
-          {projectGroups.map(([projectName, projectRuns], idx) => {
-            const verifiedInGroup = projectRuns.filter((r) => r.confidence === 'verified').length
-            const groupTitle = `${projectName} (${projectRuns.length} phiên${verifiedInGroup > 0 ? ` · ${verifiedInGroup} đã kiểm chứng` : ''})`
-            return (
-              <Collapsible
-                key={projectName}
-                title={groupTitle}
-                defaultOpen={idx === 0 || projectFilter !== 'all'}
-              >
-                <Stack gap="sm">
-                  {projectRuns.map((run) => renderRunCard(run, busy, deepEvalReady, batchRunning))}
-                </Stack>
-              </Collapsible>
-            )
-          })}
+            <Select
+              label="Loại việc"
+              labelHidden
+              value={selectedTask}
+              options={taskOptions}
+              onChange={(v) => set(advisorTaskAtom, v as TaskType)}
+            />
+          </Row>
+          {rec.recommendedAgent ? (
+            <Row gap="xs" align="center" wrap>
+              <Badge tone={scoreTone(rec.avgStars)}>
+                {rec.recommendedAgent} · {rec.avgStars?.toFixed(1)}★
+              </Badge>
+              <Text size="xs">{rec.reason}</Text>
+            </Row>
+          ) : (
+            <Text size="xs" muted>
+              {rec.reason}
+            </Text>
+          )}
         </Stack>
+      </Callout>
+
+      <Table
+        label="Ma trận Agent theo loại việc"
+        maxHeight="sm"
+        selectionMode="single"
+        selected={selectedAgentRow ? [selectedAgentRow.agent] : []}
+        emptyText="Chưa có dữ liệu chạy. Hãy đồng bộ lịch sử hoặc chạy 1 task agent."
+        columns={[
+          { key: 'agent', label: 'Agent', width: 'sm' },
+          { key: 'bugfix', label: 'Bugfix', width: 'xs' },
+          { key: 'feature', label: 'Feature', width: 'xs' },
+          { key: 'refactor', label: 'Refactor', width: 'xs', hideBelow: 'sm' },
+          { key: 'ui', label: 'UI', width: 'xs', hideBelow: 'sm' }
+        ]}
+        rows={matrixRows}
+        onSelectionChange={({ keys }) => set(selectedAgentAtom, keys[0] ?? null)}
+        onRowAction={({ key }) => set(selectedAgentAtom, key)}
+      />
+
+      {selectedAgentRow && (
+        <Box border radius="md" padding="sm" background="muted">
+          <Stack gap="xs">
+            <Row justify="between" align="center" gap="xs" wrap>
+              <Text size="sm" weight="semibold">
+                {selectedAgentRow.agent} ({selectedAgentRow.overallStars?.toFixed(1) ?? '—'}★)
+              </Text>
+              <Badge tone={selectedAgentRow.verifiedRuns > 0 ? 'success' : 'neutral'}>
+                {selectedAgentRow.verifiedRuns}/{selectedAgentRow.totalRuns} đã kiểm chứng
+              </Badge>
+            </Row>
+            <Text size="xs">{selectedAgentRow.explanation}</Text>
+            <KeyValue
+              label="Số liệu thực tế"
+              items={[
+                { label: 'Đúng ngay lượt đầu', value: `${selectedAgentRow.firstPassRate ?? 0}%` },
+                {
+                  label: 'Thời gian TB',
+                  value: formatDuration(selectedAgentRow.avgDurationMs ?? 0)
+                },
+                { label: 'Token TB', value: formatTokens(selectedAgentRow.avgTokens ?? 0) },
+                {
+                  label: 'Test đạt / lỗi',
+                  value: `${selectedAgentRow.testPassCount} / ${selectedAgentRow.testFailCount}`
+                }
+              ]}
+            />
+          </Stack>
+        </Box>
       )}
     </Stack>
   )
 }
 
-function renderSkillsTab(snap: EvalSnapshot) {
+function renderSkillImpactSubTab(snap: EvalSnapshot) {
   const selectedSkillName = read(selectedSkillAtom)
   const rows = snap.skills.map((sk) => {
     const deltaText =
@@ -1304,13 +1077,9 @@ function renderSkillsTab(snap: EvalSnapshot) {
 
   return (
     <Stack gap="sm">
-      <Text size="xs" muted>
-        Bấm vào một dòng Skill để xem giải thích bằng ngôn ngữ dễ hiểu vì sao Skill đó được xếp
-        hạng như vậy.
-      </Text>
       <Table
         label="Thống kê hiệu quả Skill"
-        maxHeight="md"
+        maxHeight="sm"
         selectionMode="single"
         selected={selectedSkillRow ? [selectedSkillRow.skill] : []}
         emptyText="Chưa ghi nhận lượt dùng Skill nào trong các phiên đã chấm."
@@ -1328,10 +1097,12 @@ function renderSkillsTab(snap: EvalSnapshot) {
       />
 
       {selectedSkillRow && (
-        <Box border radius="md" padding="sm" background="card">
+        <Box border radius="md" padding="sm" background="muted">
           <Stack gap="xs">
             <Row justify="between" align="center" wrap>
-              <Text weight="semibold">{selectedSkillRow.skill}</Text>
+              <Text size="sm" weight="semibold">
+                {selectedSkillRow.skill}
+              </Text>
               <Badge
                 tone={
                   selectedSkillRow.verdict === 'effective'
@@ -1381,7 +1152,7 @@ function renderSkillsTab(snap: EvalSnapshot) {
               ]}
             />
             {selectedSkillRow.sampleRuns.length > 0 && (
-              <Stack gap="xs">
+              <Stack gap="none">
                 <Text size="xs" weight="medium">
                   Các phiên đã dùng Skill này:
                 </Text>
@@ -1399,13 +1170,573 @@ function renderSkillsTab(snap: EvalSnapshot) {
   )
 }
 
+function renderAnalyticsSection(snap: EvalSnapshot) {
+  const analyticsOpen = read(analyticsOpenAtom)
+  const analyticsTab = read(analyticsTabAtom)
+
+  return (
+    <Box border radius="lg" padding="md" background="card">
+      <Stack gap="sm">
+        <Row justify="between" align="center" gap="xs" wrap>
+          <Heading level={3}>Hiệu suất Agent &amp; Tác động Skill</Heading>
+          <Row gap="xs" align="center">
+            <Badge tone="neutral">{`${snap.matrix.length} agent · ${snap.skills.length} skill`}</Badge>
+            <Button
+              size="xs"
+              variant="ghost"
+              icon={analyticsOpen ? 'collapse' : 'expand'}
+              onPress={() => set(analyticsOpenAtom, !analyticsOpen)}
+            >
+              {analyticsOpen ? 'Thu gọn' : 'Mở rộng'}
+            </Button>
+          </Row>
+        </Row>
+
+        {!analyticsOpen ? (
+          <Text size="xs" muted>
+            {`Agent dẫn đầu: ${snap.leadingAgent ?? '—'} · Skill nổi bật: ${snap.topSkill ?? '—'} — bấm "Mở rộng" để xem bảng so sánh.`}
+          </Text>
+        ) : (
+          <Tabs
+            label="Phân tích Hiệu suất & Skill"
+            value={analyticsTab}
+            onChange={(v) => set(analyticsTabAtom, v as AnalyticsTab)}
+          >
+            <Tab value="agents" label="Hiệu suất Agent" icon="bar-chart-3">
+              {renderAgentPerformanceSubTab(snap)}
+            </Tab>
+            <Tab value="skills" label="Tác động Skill" icon="zap">
+              {renderSkillImpactSubTab(snap)}
+            </Tab>
+          </Tabs>
+        )}
+      </Stack>
+    </Box>
+  )
+}
+
+function renderRunCard(
+  run: EvaluatedRun,
+  busy: boolean,
+  deepEvalReady: boolean,
+  batchRunning: boolean
+) {
+  const currentTags = run.userFeedback?.tags ?? []
+  const toggleVote = (target: 'up' | 'down') => {
+    const nextVote: UserVote = run.userVote === target ? null : target
+    void runAction(() =>
+      plugin.request('eval.voteRun', {
+        runId: run.id,
+        vote: nextVote,
+        ...(nextVote === 'down' && currentTags.length > 0 ? { tags: currentTags } : {})
+      })
+    )
+  }
+
+  const toggleFeedbackTag = (tag: FeedbackReasonTag) => {
+    const nextTags = currentTags.includes(tag)
+      ? currentTags.filter((t) => t !== tag)
+      : [...currentTags, tag]
+    void runAction(() =>
+      plugin.request('eval.voteRun', {
+        runId: run.id,
+        vote: 'down',
+        tags: nextTags
+      })
+    )
+  }
+
+  const conf = confidenceBadge(run)
+  const mode: TaskMode = run.taskMode ?? 'code'
+  const emptyDiff = isEmptyDiffRun(run)
+  const antiTamperCount = run.antiTamperFlags?.length ?? 0
+  const visibleSkills = run.skillsUsed.slice(0, 2)
+  const extraSkillCount = Math.max(0, run.skillsUsed.length - visibleSkills.length)
+  const isExpanded = Boolean(read(expandedRunIdsAtom)[run.id])
+
+  return (
+    <Box key={run.id} border radius="md" padding="sm" background="muted">
+      <Stack gap="xs">
+        <Row justify="between" align="center" gap="xs">
+          <Text weight="semibold" truncate>
+            {run.title}
+          </Text>
+          <Badge tone={scoreTone(run.finalScore)}>{run.finalScore.toFixed(1)}★</Badge>
+        </Row>
+
+        <Text size="xs" muted>
+          {`${run.workspaceName || 'Workspace'} · ${run.agent} · ${TASK_TYPE_LABELS[run.taskType]} · ${formatDuration(run.durationMs)} · ${formatTokens(run.totalTokens)} tok`}
+        </Text>
+
+        <Row gap="xs" wrap>
+          <Badge tone={conf.tone}>{conf.label}</Badge>
+          <Badge tone={emptyDiff ? 'neutral' : 'accent'}>
+            {emptyDiff ? '0 diff' : `+${run.diffInsertions}/-${run.diffDeletions}`}
+          </Badge>
+          {run.buildSignal && run.buildSignal !== 'unknown' && (
+            <Badge tone={run.buildSignal === 'pass' ? 'success' : 'danger'}>
+              {run.buildSignal === 'pass' ? 'Build đạt' : 'Build lỗi'}
+            </Badge>
+          )}
+          {run.testSignal !== 'unknown' && (
+            <Badge tone={run.testSignal === 'pass' ? 'success' : 'danger'}>
+              {run.testSignal === 'pass' ? 'Test đạt' : 'Test lỗi'}
+            </Badge>
+          )}
+          {antiTamperCount > 0 && (
+            <Badge tone="danger">{`Anti-Tamper (${antiTamperCount})`}</Badge>
+          )}
+          {run.ceilingApplied && run.finalScore <= run.ceilingApplied.cap && (
+            <Badge tone="warning">{`Trần ${run.ceilingApplied.cap.toFixed(1)}★`}</Badge>
+          )}
+          {run.trajectory?.editedAfterLastVerify && <Badge tone="warning">Sửa sau verify</Badge>}
+          {run.trajectory && run.trajectory.errorLoopCount > 0 && (
+            <Badge tone="danger">{`Lặp lỗi (${run.trajectory.errorLoopCount})`}</Badge>
+          )}
+          {visibleSkills.map((sk) => (
+            <Badge key={sk} tone="accent">
+              {`skill: ${sk}`}
+            </Badge>
+          ))}
+          {extraSkillCount > 0 && <Badge tone="neutral">{`+${extraSkillCount} skill`}</Badge>}
+        </Row>
+
+        <Row justify="between" align="center" gap="xs" wrap>
+          <Row gap="xs" wrap>
+            <Button
+              size="xs"
+              variant="outline"
+              tone="accent"
+              disabled={busy || batchRunning || !deepEvalReady}
+              tooltip={
+                !deepEvalReady
+                  ? 'Cần cài ít nhất 1 CLI (agy, claude hoặc codex) trên máy để chấm'
+                  : batchRunning
+                    ? 'Đang chấm hàng loạt AI Judge — vui lòng đợi hoặc bấm Dừng'
+                    : 'Chấm sâu 3 trục bằng CLI cục bộ (agy / claude / codex) — tự chọn khác họ nếu có'
+              }
+              onPress={() => {
+                void runAction(() =>
+                  plugin.request('eval.runDeepEval', { runId: run.id }, { timeoutMs: 120_000 })
+                )
+              }}
+            >
+              Chấm AI Judge
+            </Button>
+            <Button
+              size="xs"
+              variant={run.userVote === 'up' ? 'solid' : 'outline'}
+              tone={run.userVote === 'up' ? 'success' : 'neutral'}
+              disabled={busy}
+              onPress={() => toggleVote('up')}
+            >
+              Tốt
+            </Button>
+            <Button
+              size="xs"
+              variant={run.userVote === 'down' ? 'solid' : 'outline'}
+              tone={run.userVote === 'down' ? 'danger' : 'neutral'}
+              disabled={busy}
+              onPress={() => toggleVote('down')}
+            >
+              Chưa ổn
+            </Button>
+          </Row>
+        </Row>
+
+        {run.userVote === 'down' && (
+          <Stack gap="xs">
+            <Text size="xs" muted>
+              Chọn nhanh lý do (giúp hiệu chuẩn AI Judge):
+            </Text>
+            <Row gap="xs" wrap>
+              {ALL_FEEDBACK_TAGS.map((tag) => {
+                const active = currentTags.includes(tag)
+                return (
+                  <Button
+                    key={tag}
+                    size="xs"
+                    variant={active ? 'solid' : 'outline'}
+                    tone={active ? 'danger' : 'neutral'}
+                    disabled={busy}
+                    onPress={() => toggleFeedbackTag(tag)}
+                  >
+                    {FEEDBACK_TAG_LABELS[tag]}
+                  </Button>
+                )
+              })}
+            </Row>
+          </Stack>
+        )}
+
+        <Collapsible
+          title="Chi tiết chấm điểm, nhận xét AI & Chỉnh sửa"
+          open={isExpanded}
+          onChange={(open) =>
+            update(expandedRunIdsAtom, (prev) => ({ ...prev, [run.id]: open }))
+          }
+        >
+          {isExpanded ? (
+            <Stack gap="sm">
+              {renderScoreDetails(run)}
+              <Separator />
+              <Stack gap="xs">
+                <Text size="xs" weight="semibold">
+                  Chỉnh sửa phiên chạy
+                </Text>
+                <Row justify="between" align="center" gap="xs" wrap>
+                  <Row gap="xs" wrap>
+                    <Select
+                      label="Đổi loại việc"
+                      value={run.taskType}
+                      options={ALL_TASK_TYPES.map((t) => ({
+                        value: t,
+                        label: TASK_TYPE_LABELS[t]
+                      }))}
+                      disabled={busy}
+                      onChange={(val) => {
+                        void runAction(() =>
+                          plugin.request('eval.overrideTaskType', {
+                            runId: run.id,
+                            taskType: val as TaskType
+                          })
+                        )
+                      }}
+                    />
+                    <Select
+                      label="Chế độ tác vụ"
+                      value={mode}
+                      options={[
+                        { value: 'code', label: TASK_MODE_LABELS.code },
+                        { value: 'qa', label: TASK_MODE_LABELS.qa }
+                      ]}
+                      disabled={busy}
+                      onChange={(val) => {
+                        void runAction(() =>
+                          plugin.request('eval.overrideTaskMode', {
+                            runId: run.id,
+                            taskMode: val as TaskMode
+                          })
+                        )
+                      }}
+                    />
+                  </Row>
+                  <Button
+                    size="xs"
+                    variant="ghost"
+                    tone="danger"
+                    disabled={busy}
+                    onPress={() => {
+                      void runAction(() => plugin.request('eval.deleteRun', { runId: run.id }))
+                    }}
+                  >
+                    Xóa phiên
+                  </Button>
+                </Row>
+              </Stack>
+            </Stack>
+          ) : null}
+        </Collapsible>
+      </Stack>
+    </Box>
+  )
+}
+
+function renderSessionsSection(snap: EvalSnapshot, busy: boolean) {
+  const projectFilter = read(projectFilterAtom)
+  const agentFilter = read(agentFilterAtom)
+  const judgeStatusFilter = read(judgeStatusFilterAtom)
+  const taskFilter = read(taskFilterAtom)
+  const hideEmptyRuns = read(hideEmptyRunsAtom)
+  const currentPage = read(sessionPageAtom)
+  const cleanupOpen = read(cleanupOpenAtom)
+  const cleanupMode = read(cleanupModeAtom)
+
+  const deepEvalReady = Boolean(snap.deepEvalStatus?.ready)
+  const batchRunning = Boolean(snap.batchDeepEval?.running)
+
+  const uniqueProjects = Array.from(new Set(snap.runs.map((r) => r.workspaceName))).sort()
+  if (projectFilter !== 'all' && !uniqueProjects.includes(projectFilter)) {
+    uniqueProjects.push(projectFilter)
+  }
+  const uniqueAgents = Array.from(new Set(snap.runs.map((r) => r.agent))).sort()
+  if (agentFilter !== 'all' && !uniqueAgents.includes(agentFilter)) {
+    uniqueAgents.push(agentFilter)
+  }
+
+  const orderedRuns = sortRunsNewestFirst(snap.runs)
+  const matchingWithoutEmptyToggle = orderedRuns.filter((r) => {
+    if (projectFilter !== 'all' && r.workspaceName !== projectFilter) return false
+    if (agentFilter !== 'all' && r.agent !== agentFilter) return false
+    if (judgeStatusFilter === 'judged' && !r.deepEval) return false
+    if (judgeStatusFilter === 'unjudged' && r.deepEval) return false
+    if (taskFilter !== 'all' && r.taskType !== taskFilter) return false
+    return true
+  })
+
+  const filtered = hideEmptyRuns
+    ? matchingWithoutEmptyToggle.filter((r) => !isEmptyDiffRun(r))
+    : matchingWithoutEmptyToggle
+  const hiddenEmptyCount = matchingWithoutEmptyToggle.length - filtered.length
+
+  const hasActiveFilter =
+    projectFilter !== 'all' ||
+    agentFilter !== 'all' ||
+    judgeStatusFilter !== 'all' ||
+    taskFilter !== 'all' ||
+    hideEmptyRuns
+
+  const totalPages = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE))
+  const safePage = Math.min(Math.max(1, currentPage), totalPages)
+  const startIdx = (safePage - 1) * PAGE_SIZE
+  const pageRuns = filtered.slice(startIdx, startIdx + PAGE_SIZE)
+  const endIdx = startIdx + pageRuns.length
+
+  const emptyRunIds = selectCleanupTargets(snap.runs, filtered, 'empty')
+  const oldRunIds = selectCleanupTargets(snap.runs, filtered, 'old')
+  const filteredRunIds = selectCleanupTargets(snap.runs, filtered, 'filtered')
+  const allRunIds = selectCleanupTargets(snap.runs, filtered, 'all')
+  const activeCleanupIds = selectCleanupTargets(snap.runs, filtered, cleanupMode)
+
+  const openOrCloseCleanup = () => {
+    if (cleanupOpen) {
+      set(cleanupOpenAtom, false)
+      return
+    }
+    if (emptyRunIds.length > 0) set(cleanupModeAtom, 'empty')
+    else if (oldRunIds.length > 0) set(cleanupModeAtom, 'old')
+    else if (hasActiveFilter && filteredRunIds.length > 0) set(cleanupModeAtom, 'filtered')
+    else set(cleanupModeAtom, 'all')
+    set(cleanupOpenAtom, true)
+  }
+
+  const resetFilters = () => {
+    set(projectFilterAtom, 'all')
+    set(agentFilterAtom, 'all')
+    set(judgeStatusFilterAtom, 'all')
+    set(taskFilterAtom, 'all')
+    set(hideEmptyRunsAtom, false)
+    set(sessionPageAtom, 1)
+  }
+
+  const executeCleanup = () => {
+    if (activeCleanupIds.length === 0) return
+    void runAction(async () => {
+      const next =
+        cleanupMode === 'all'
+          ? await plugin.request('eval.clearAll')
+          : await plugin.request('eval.deleteRuns', { runIds: activeCleanupIds })
+      set(cleanupOpenAtom, false)
+      set(sessionPageAtom, 1)
+      return next
+    })
+  }
+
+  return (
+    <Box border radius="lg" padding="md" background="card">
+      <Stack gap="sm">
+        <Row justify="between" align="center" gap="xs" wrap>
+          <Heading level={3}>Danh sách Phiên làm việc</Heading>
+          <Row gap="xs" align="center">
+            <Badge tone="accent">{`${filtered.length}/${snap.runs.length} phiên`}</Badge>
+            <Button
+              size="xs"
+              variant={cleanupOpen ? 'solid' : 'ghost'}
+              tone="danger"
+              icon="delete"
+              disabled={busy || batchRunning || snap.runs.length === 0}
+              onPress={openOrCloseCleanup}
+            >
+              Dọn phiên
+            </Button>
+          </Row>
+        </Row>
+
+        <Box border radius="md" padding="sm" background="muted">
+          <Stack gap="xs">
+            <Grid columns={2} gap="xs">
+              <Select
+                label="Lọc theo Dự án"
+                labelHidden
+                value={projectFilter}
+                options={[
+                  { value: 'all', label: 'Tất cả Dự án' },
+                  ...uniqueProjects.map((p) => ({ value: p, label: p }))
+                ]}
+                onChange={(v) => {
+                  set(projectFilterAtom, v)
+                  set(sessionPageAtom, 1)
+                }}
+              />
+              <Select
+                label="Lọc theo Agent"
+                labelHidden
+                value={agentFilter}
+                options={[
+                  { value: 'all', label: 'Tất cả Agent' },
+                  ...uniqueAgents.map((a) => ({ value: a, label: a }))
+                ]}
+                onChange={(v) => {
+                  set(agentFilterAtom, v)
+                  set(sessionPageAtom, 1)
+                }}
+              />
+              <Select
+                label="Trạng thái AI Judge"
+                labelHidden
+                value={judgeStatusFilter}
+                options={[
+                  { value: 'all', label: 'AI Judge: Tất cả' },
+                  { value: 'unjudged', label: 'AI Judge: Chưa chấm' },
+                  { value: 'judged', label: 'AI Judge: Đã chấm' }
+                ]}
+                onChange={(v) => {
+                  set(judgeStatusFilterAtom, v as JudgeStatusFilter)
+                  set(sessionPageAtom, 1)
+                }}
+              />
+              <Select
+                label="Lọc theo Loại việc"
+                labelHidden
+                value={taskFilter}
+                options={[
+                  { value: 'all', label: 'Tất cả Loại việc' },
+                  ...ALL_TASK_TYPES.map((t) => ({ value: t, label: TASK_TYPE_LABELS[t] }))
+                ]}
+                onChange={(v) => {
+                  set(taskFilterAtom, v)
+                  set(sessionPageAtom, 1)
+                }}
+              />
+            </Grid>
+
+            <Row justify="between" align="center" gap="xs" wrap>
+              <Switch
+                label="Ẩn phiên rỗng (0 diff)"
+                checked={hideEmptyRuns}
+                onChange={(checked) => {
+                  set(hideEmptyRunsAtom, checked)
+                  set(sessionPageAtom, 1)
+                }}
+              />
+              {hasActiveFilter && (
+                <Button size="xs" variant="ghost" onPress={resetFilters}>
+                  Đặt lại bộ lọc
+                </Button>
+              )}
+            </Row>
+          </Stack>
+        </Box>
+
+        {cleanupOpen && (
+          <Box border="warning" radius="md" padding="sm" background="muted">
+            <Stack gap="xs">
+              <Text size="xs" weight="semibold">
+                Dọn bớt phiên cũ / phiên rỗng (xác nhận trước khi xóa)
+              </Text>
+              <Select
+                label="Phạm vi dọn phiên"
+                value={cleanupMode}
+                disabled={busy || batchRunning}
+                options={[
+                  { value: 'empty', label: `Phiên rỗng 0 diff (${emptyRunIds.length} phiên)` },
+                  {
+                    value: 'old',
+                    label: `Phiên cũ ngoài ${KEEP_RECENT_COUNT} phiên gần nhất (${oldRunIds.length} phiên)`
+                  },
+                  {
+                    value: 'filtered',
+                    label: `Các phiên khớp bộ lọc hiện tại (${filteredRunIds.length} phiên)`
+                  },
+                  { value: 'all', label: `Toàn bộ lịch sử (${allRunIds.length} phiên)` }
+                ]}
+                onChange={(v) => set(cleanupModeAtom, v as CleanupMode)}
+              />
+              <Text size="xs" tone={activeCleanupIds.length > 0 ? 'warning' : 'neutral'}>
+                {activeCleanupIds.length > 0
+                  ? `Sẽ xóa vĩnh viễn ${activeCleanupIds.length} phiên (không thể hoàn tác).`
+                  : 'Không có phiên nào thuộc phạm vi đã chọn.'}
+              </Text>
+              <Row justify="end" align="center" gap="xs">
+                <Button
+                  size="xs"
+                  variant="outline"
+                  disabled={busy}
+                  onPress={() => set(cleanupOpenAtom, false)}
+                >
+                  Hủy
+                </Button>
+                <Button
+                  size="xs"
+                  variant="solid"
+                  tone="danger"
+                  disabled={busy || batchRunning || activeCleanupIds.length === 0}
+                  onPress={executeCleanup}
+                >
+                  {`Xác nhận xóa (${activeCleanupIds.length})`}
+                </Button>
+              </Row>
+            </Stack>
+          </Box>
+        )}
+
+        {filtered.length === 0 ? (
+          <EmptyState
+            title="Chưa có phiên chạy nào khớp bộ lọc"
+            description={
+              hasActiveFilter
+                ? 'Thử tắt bộ lọc hoặc tắt mục Ẩn phiên rỗng (0 diff) để xem thêm phiên.'
+                : 'Bấm Đồng bộ lịch sử ở khối Tổng quan để nạp các session gần đây.'
+            }
+            icon="bar-chart-3"
+          />
+        ) : (
+          <Stack gap="sm">
+            <Text size="xs" muted>
+              {`Hiển thị ${startIdx + 1}–${endIdx} / ${filtered.length} phiên gần nhất${hiddenEmptyCount > 0 ? ` · đã ẩn ${hiddenEmptyCount} phiên rỗng` : ''}`}
+            </Text>
+
+            <Stack gap="sm">
+              {pageRuns.map((run) => renderRunCard(run, busy, deepEvalReady, batchRunning))}
+            </Stack>
+
+            {totalPages > 1 && (
+              <Box border radius="md" padding="xs" background="muted">
+                <Row justify="between" align="center" gap="xs">
+                  <Button
+                    size="xs"
+                    variant="outline"
+                    disabled={safePage <= 1}
+                    onPress={() => set(sessionPageAtom, Math.max(1, safePage - 1))}
+                  >
+                    Trang trước
+                  </Button>
+                  <Text size="xs" muted>
+                    {`Trang ${safePage} / ${totalPages}`}
+                  </Text>
+                  <Button
+                    size="xs"
+                    variant="outline"
+                    disabled={safePage >= totalPages}
+                    onPress={() => set(sessionPageAtom, Math.min(totalPages, safePage + 1))}
+                  >
+                    Trang sau
+                  </Button>
+                </Row>
+              </Box>
+            )}
+          </Stack>
+        )}
+      </Stack>
+    </Box>
+  )
+}
+
 export default function AgentEvaluatorPanel() {
   const snap = read(snapshotAtom)
   const loading = read(loadingAtom)
   const busy = read(busyAtom)
   const err = read(errorAtom)
-  const activeTab = read(activeTabAtom)
-  const batchRunning = Boolean(snap?.batchDeepEval?.running)
 
   if (loading && !snap) {
     return (
@@ -1422,28 +1753,11 @@ export default function AgentEvaluatorPanel() {
           <Heading level={2}>Agent Evaluator</Heading>
           <Badge tone="accent">{snap?.totalRuns ?? 0} phiên</Badge>
         </Row>
-        <Row gap="xs">
-          <Button
-            size="xs"
-            variant="outline"
-            icon="refresh"
-            disabled={busy}
-            onPress={() => void runAction(() => plugin.request('eval.syncSessions'))}
-          >
-            Đồng bộ lịch sử
-          </Button>
-          {(snap?.totalRuns ?? 0) > 0 && (
-            <Button
-              size="xs"
-              variant="ghost"
-              tone="danger"
-              disabled={busy || batchRunning}
-              onPress={() => void runAction(() => plugin.request('eval.clearAll'))}
-            >
-              Xóa hết
-            </Button>
-          )}
-        </Row>
+        {snap?.lastSyncedAt ? (
+          <Text size="xs" muted>
+            Đã đồng bộ
+          </Text>
+        ) : null}
       </Row>
 
       {err && (
@@ -1452,32 +1766,12 @@ export default function AgentEvaluatorPanel() {
         </Callout>
       )}
 
-      {renderBatchProgressBanner(snap?.batchDeepEval, busy)}
-
-      {snap?.lastNotice && (
-        <Text size="xs" muted>
-          {snap.lastNotice}
-        </Text>
-      )}
-
-      <Separator />
-
       {snap && (
-        <Tabs
-          label="Chế độ xem Agent Evaluator"
-          value={activeTab}
-          onChange={(v) => set(activeTabAtom, v as 'matrix' | 'sessions' | 'skills')}
-        >
-          <Tab value="matrix" label="Ma trận & Gợi ý" icon="bar-chart-3">
-            {renderMatrixTab(snap)}
-          </Tab>
-          <Tab value="sessions" label="Phiên chạy" icon="activity">
-            {renderSessionsTab(snap, busy)}
-          </Tab>
-          <Tab value="skills" label="Hiệu quả Skill" icon="zap">
-            {renderSkillsTab(snap)}
-          </Tab>
-        </Tabs>
+        <Stack gap="md">
+          {renderOverviewSection(snap, busy)}
+          {renderAnalyticsSection(snap)}
+          {renderSessionsSection(snap, busy)}
+        </Stack>
       )}
     </Stack>
   )

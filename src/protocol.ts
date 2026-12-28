@@ -474,6 +474,7 @@ declare module 'orca' {
     }
     'eval.cancelBatchDeepEval': { output: EvalSnapshot }
     'eval.deleteRun': { input: { runId: string }; output: EvalSnapshot }
+    'eval.deleteRuns': { input: { runIds: string[] }; output: EvalSnapshot }
     'eval.clearAll': { output: EvalSnapshot }
   }
   interface PluginPanelEvents {
