@@ -1,9 +1,11 @@
 declare const process: {
   readonly env: Record<string, string | undefined>
+  readonly platform: string
 }
 
 declare module 'node:os' {
   export function homedir(): string
+  export function tmpdir(): string
 }
 
 declare module 'node:path' {
@@ -24,6 +26,8 @@ declare module 'node:fs' {
   export function existsSync(path: string): boolean
   export function readdirSync(path: string): string[]
   export function readFileSync(path: string, encoding: 'utf8'): string
+  export function writeFileSync(path: string, data: string, encoding: 'utf8'): void
+  export function unlinkSync(path: string): void
   export function statSync(path: string): StatLike
 }
 
