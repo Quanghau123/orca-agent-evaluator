@@ -139,6 +139,43 @@ export type DeepEvalConfigStatus = {
   singleCliFallback: boolean
 }
 
+export type BatchDeepEvalFilter = {
+  workspaceName?: string
+  agent?: string
+  taskType?: TaskType
+  runIds?: string[]
+}
+
+export type BatchDeepEvalItemError = {
+  runId: string
+  title: string
+  message: string
+}
+
+export type BatchDeepEvalState = {
+  running: boolean
+  cancelRequested: boolean
+  status: 'idle' | 'running' | 'completed' | 'cancelled'
+  total: number
+  processed: number
+  succeeded: number
+  failed: number
+  skipped: number
+  currentRunId: string | null
+  currentTitle: string | null
+  message: string | null
+  errors: BatchDeepEvalItemError[]
+  startedAt: number | null
+  finishedAt: number | null
+}
+
+export type BatchSelectionResult = {
+  eligible: EvaluatedRun[]
+  skippedAlreadyJudged: number
+  skippedInvalid: number
+  totalInScope: number
+}
+
 export type ScoreBreakdown = {
   outcomePts: number
   cleanlinessPts: number
@@ -262,6 +299,7 @@ export type EvalSnapshot = {
   topSkill: string | null
   activeAgentsCount: number
   deepEvalStatus?: DeepEvalConfigStatus
+  batchDeepEval?: BatchDeepEvalState
   alignment?: JudgeAlignmentMetrics
   runs: EvaluatedRun[]
   matrix: AgentMatrixRow[]
@@ -325,6 +363,90 @@ export const JUDGE_MODE_LABELS: Record<JudgeSelectionMode, string> = {
   codex: 'Cố định: Codex CLI (codex)'
 }
 
+const PLACEHOLDER_RUN_TITLES = new Set(['Agent Task', 'Phiên nối tiếp (Carry-over)'])
+
+/** Checks whether a run contains enough evidence or meaningful title to audit via AI Judge. */
+export function hasValidDataForDeepEval(run: EvaluatedRun): boolean {
+  if (run.sessionId && run.sessionId.trim().length > 0) return true
+  if (run.fullPrompt && run.fullPrompt.trim().length > 0) return true
+  if (run.diffPatchExcerpt && run.diffPatchExcerpt.trim().length > 0) return true
+  if (run.commandLogs && run.commandLogs.trim().length > 0) return true
+  if (run.diffFiles > 0) return true
+  const title = run.title.trim()
+  return title.length > 0 && !PLACEHOLDER_RUN_TITLES.has(title)
+}
+
+function batchEvidencePriority(run: EvaluatedRun): number {
+  let score = 0
+  if (run.diffPatchExcerpt && run.diffPatchExcerpt.trim().length > 0) score += 3
+  else if (run.diffFiles > 0) score += 2
+  if (run.commandLogs && run.commandLogs.trim().length > 0) score += 2
+  if (run.fullPrompt && run.fullPrompt.trim().length > 0) score += 2
+  if (run.sessionId && run.sessionId.trim().length > 0) score += 1
+  return score
+}
+
+/**
+ * Selects unevaluated, valid runs for batch AI Judge, optionally scoped by UI filter.
+ * Prioritizes runs with richer persisted evidence first, then newest finishedAt first.
+ */
+export function selectRunsForBatchDeepEval(
+  runs: readonly EvaluatedRun[],
+  filter?: BatchDeepEvalFilter
+): BatchSelectionResult {
+  const runIdSet =
+    filter?.runIds && filter.runIds.length > 0 ? new Set(filter.runIds) : null
+
+  const inScope = runs.filter((r) => {
+    if (
+      filter?.workspaceName &&
+      filter.workspaceName !== 'all' &&
+      r.workspaceName !== filter.workspaceName
+    ) {
+      return false
+    }
+    if (filter?.agent && filter.agent !== 'all' && r.agent !== filter.agent) {
+      return false
+    }
+    if (filter?.taskType && r.taskType !== filter.taskType) {
+      return false
+    }
+    if (runIdSet && !runIdSet.has(r.id)) {
+      return false
+    }
+    return true
+  })
+
+  let skippedAlreadyJudged = 0
+  let skippedInvalid = 0
+  const eligible: EvaluatedRun[] = []
+
+  for (const run of inScope) {
+    if (run.deepEval) {
+      skippedAlreadyJudged += 1
+      continue
+    }
+    if (!hasValidDataForDeepEval(run)) {
+      skippedInvalid += 1
+      continue
+    }
+    eligible.push(run)
+  }
+
+  eligible.sort((a, b) => {
+    const prioDiff = batchEvidencePriority(b) - batchEvidencePriority(a)
+    if (prioDiff !== 0) return prioDiff
+    return b.finishedAt - a.finishedAt
+  })
+
+  return {
+    eligible,
+    skippedAlreadyJudged,
+    skippedInvalid,
+    totalInScope: inScope.length
+  }
+}
+
 declare module 'orca' {
   interface PluginRequests {
     'eval.getSnapshot': { output: EvalSnapshot }
@@ -346,6 +468,11 @@ declare module 'orca' {
     }
     'eval.refreshCliJudges': { output: EvalSnapshot }
     'eval.runDeepEval': { input: { runId: string }; output: EvalSnapshot }
+    'eval.runBatchDeepEval': {
+      input: BatchDeepEvalFilter | undefined
+      output: EvalSnapshot
+    }
+    'eval.cancelBatchDeepEval': { output: EvalSnapshot }
     'eval.deleteRun': { input: { runId: string }; output: EvalSnapshot }
     'eval.clearAll': { output: EvalSnapshot }
   }

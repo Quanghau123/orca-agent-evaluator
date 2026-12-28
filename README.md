@@ -132,10 +132,11 @@ Chạy theo yêu cầu khi người dùng bấm **`Chấm AI Judge`** bằng **t
    - **Antigravity CLI (`agy`)**: chạy `agy --version` để kiểm tra.
    - **Claude Code CLI (`claude`)**: chạy `claude --version` để kiểm tra.
    - **Codex CLI (`codex`)**: chạy `codex --version` để kiểm tra.
-2. **Chọn chế độ Judge trong Orca:**
+2. **Chọn chế độ Judge & Chấm hàng loạt trong Orca:**
    - Mở **Agent Evaluator → Phiên chạy → AI Judge CLI**, kiểm tra danh sách CLI đã nhận diện (có nút **Kiểm tra lại CLI**).
    - Giữ mặc định **`Tự động — Cross-Family (Khuyên dùng)`** hoặc chọn cố định **`agy` / `claude` / `codex`**, rồi bấm **Lưu chế độ Judge**.
    - Nếu máy chỉ có 1 CLI duy nhất, chế độ Tự động vẫn hoạt động bình thường nhờ cơ chế fallback cùng họ kèm cảnh báo nhẹ.
+   - **Chấm hàng loạt (`Chấm tất cả AI Judge (N)`):** bấm một lần ngay phía trên danh sách phiên (hỗ trợ chạy theo bộ lọc Project / Agent / Loại việc đang chọn). Plugin tự bỏ qua các phiên đã chấm hoặc thiếu dữ liệu, ưu tiên phiên có đủ bằng chứng, chạy **tuần tự từng phiên** để không quá tải CLI cục bộ, cập nhật tiến độ realtime + lưu ngay sau mỗi phiên, có khóa chống bấm trùng và hỗ trợ nút **Dừng chấm** an toàn.
 
 ---
 

@@ -41,7 +41,11 @@ import {
 import {
   ALL_FEEDBACK_TAGS,
   JUDGE_MODE_LABELS,
+  selectRunsForBatchDeepEval,
   type AntiTamperFlag,
+  type BatchDeepEvalFilter,
+  type BatchDeepEvalItemError,
+  type BatchDeepEvalState,
   type BuildSignal,
   type CalibrationCase,
   type DeepEvalConfigStatus,
@@ -131,6 +135,25 @@ export type WorkerDeps = {
 
 function createRunId(): string {
   return `run_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`
+}
+
+function createIdleBatchState(): BatchDeepEvalState {
+  return {
+    running: false,
+    cancelRequested: false,
+    status: 'idle',
+    total: 0,
+    processed: 0,
+    succeeded: 0,
+    failed: 0,
+    skipped: 0,
+    currentRunId: null,
+    currentTitle: null,
+    message: null,
+    errors: [],
+    startedAt: null,
+    finishedAt: null
+  }
 }
 
 function normalizeJudgeMode(raw: unknown): JudgeSelectionMode {
@@ -562,6 +585,9 @@ export function createWorker(deps: WorkerDeps = {}) {
     let lastNotice: string | null = null
     let lastSyncedAt: number | null = null
     let cachedCliProbe: { probe: CliJudgeEnvProbe; at: number } | null = null
+    let batchLockHeld = false
+    let singleDeepEvalRunning = false
+    let batchState: BatchDeepEvalState = createIdleBatchState()
     const tracesByTerminalId = new Map<string, ActiveTrace>()
     const tracesByPaneKey = new Map<string, ActiveTrace>()
     const lastSessionByTerminalId = new Map<string, string>()
@@ -581,20 +607,24 @@ export function createWorker(deps: WorkerDeps = {}) {
     }
 
     const updateStatusBar = async (snapshot: EvalSnapshot): Promise<void> => {
-      const text =
-        snapshot.totalRuns === 0
+      const batch = snapshot.batchDeepEval
+      const text = batch?.running
+        ? `Eval: AI Judge ${Math.min(batch.processed + 1, batch.total)}/${batch.total}...`
+        : snapshot.totalRuns === 0
           ? 'Eval: Chưa có dữ liệu'
           : snapshot.leadingAgent
             ? `Eval: ${snapshot.leadingAgent} (${snapshot.totalRuns} lượt)`
             : `Eval: ${snapshot.totalRuns} lượt`
-      const tooltip = snapshot.leadingAgent
-        ? `Agent Evaluator — Dẫn đầu: ${snapshot.leadingAgent} · 1-pass: ${snapshot.firstPassRate ?? 0}%`
-        : 'Agent Evaluator — Tự động chấm sao Agent & Skill'
+      const tooltip = batch?.running
+        ? batch.message ?? `Đang chấm AI Judge hàng loạt (${batch.processed}/${batch.total})`
+        : snapshot.leadingAgent
+          ? `Agent Evaluator — Dẫn đầu: ${snapshot.leadingAgent} · 1-pass: ${snapshot.firstPassRate ?? 0}%`
+          : 'Agent Evaluator — Tự động chấm sao Agent & Skill'
       try {
         await orca.host.call('statusBar.update', {
           id: 'eval-status',
           text,
-          tone: snapshot.totalRuns > 0 ? 'accent' : 'neutral',
+          tone: batch?.running || snapshot.totalRuns > 0 ? 'accent' : 'neutral',
           tooltip
         })
       } catch {
@@ -651,6 +681,7 @@ export function createWorker(deps: WorkerDeps = {}) {
       const snapshot: EvalSnapshot = {
         ...buildEvalSnapshot(runs, { lastSyncedAt, lastNotice }),
         deepEvalStatus,
+        batchDeepEval: { ...batchState, errors: [...batchState.errors] },
         alignment
       }
       orca.panels.post('eval.snapshot', snapshot)
@@ -1478,26 +1509,21 @@ export function createWorker(deps: WorkerDeps = {}) {
       return buildAndSyncUi()
     })
 
-    orca.panels.handle('eval.runDeepEval', async ({ runId }: { runId: string }) => {
-      let status = await getDeepEvalStatus()
-      if (status.availableClis.length === 0) {
-        status = await getDeepEvalStatus(true)
-      }
-
-      const runs = await readStoredRuns(orca)
-      const target = runs.find((r) => r.id === runId)
-      if (!target) {
-        throw new Error('Không tìm thấy phiên chạy cần chấm AI Judge.')
-      }
-
+    const evaluateSingleRunWithCliJudge = async (
+      target: EvaluatedRun,
+      status: DeepEvalConfigStatus,
+      runsSnapshot: readonly EvaluatedRun[],
+      storedCases: readonly CalibrationCase[]
+    ) => {
       const plan = buildCliJudgeExecutionPlan(target.agent, status.availableClis, status.judgeMode)
       if (!plan.ok) {
         throw new Error(plan.message)
       }
 
-      const storedCases = await readStoredCalibrationCases(orca)
       const calibrationExamples = selectCalibrationExamplesForRun(
-        storedCases.length > 0 ? storedCases : extractCalibrationCases(runs, MAX_CALIBRATION_CASES),
+        storedCases.length > 0
+          ? storedCases
+          : extractCalibrationCases(runsSnapshot, MAX_CALIBRATION_CASES),
         {
           runId: target.id,
           taskType: target.taskType,
@@ -1537,51 +1563,339 @@ export function createWorker(deps: WorkerDeps = {}) {
         )
       }
 
-      const routing = chosenRouting
-
       const deepEval: DeepEvalResult = {
         ...rawDeepEval,
-        judgeCli: rawDeepEval.judgeCli ?? routing.cli,
-        judgeProvider: rawDeepEval.judgeProvider ?? routing.cli,
-        judgeModel: rawDeepEval.judgeModel ?? `${routing.cli} CLI`,
-        crossFamily: rawDeepEval.crossFamily ?? routing.crossFamily,
-        singleCliFallback: rawDeepEval.singleCliFallback ?? routing.singleCliFallback,
+        judgeCli: rawDeepEval.judgeCli ?? chosenRouting.cli,
+        judgeProvider: rawDeepEval.judgeProvider ?? chosenRouting.cli,
+        judgeModel: rawDeepEval.judgeModel ?? `${chosenRouting.cli} CLI`,
+        crossFamily: rawDeepEval.crossFamily ?? chosenRouting.crossFamily,
+        singleCliFallback: rawDeepEval.singleCliFallback ?? chosenRouting.singleCliFallback,
         biasWarning:
-          rawDeepEval.biasWarning !== undefined ? rawDeepEval.biasWarning : routing.biasWarning
+          rawDeepEval.biasWarning !== undefined
+            ? rawDeepEval.biasWarning
+            : chosenRouting.biasWarning
       }
 
+      return { deepEval, routing: chosenRouting, calibrationCount: calibrationExamples.length }
+    }
+
+    const persistDeepEvalResult = async (
+      runId: string,
+      deepEval: DeepEvalResult
+    ): Promise<EvaluatedRun | null> => {
+      // Re-read storage so concurrent votes, overrides, or deletions are preserved.
+      const latestRuns = await readStoredRuns(orca)
+      const latestTarget = latestRuns.find((r) => r.id === runId)
+      if (!latestTarget) return null
+
+      const storedCases = await readStoredCalibrationCases(orca)
       const enrichedTrajectory =
-        target.trajectory ??
-        (target.sessionId ? getSessionTrajectory(target.sessionId) ?? undefined : undefined)
-      const tokenMedians = computeWorkspaceTokenMedians(runs)
-      const alignment = computeJudgeAlignmentMetrics(runs, storedCases.length)
+        latestTarget.trajectory ??
+        (latestTarget.sessionId
+          ? getSessionTrajectory(latestTarget.sessionId) ?? undefined
+          : undefined)
+      const tokenMedians = computeWorkspaceTokenMedians(latestRuns)
+      const alignment = computeJudgeAlignmentMetrics(latestRuns, storedCases.length)
 
       const rescoredTarget = rescoreRun(
         {
-          ...target,
+          ...latestTarget,
           deepEval,
           ...(enrichedTrajectory
             ? {
                 trajectory: enrichedTrajectory,
-                toolCallCount: Math.max(target.toolCallCount, enrichedTrajectory.totalToolCalls),
-                loopCount: Math.max(target.loopCount, enrichedTrajectory.errorLoopCount)
+                toolCallCount: Math.max(latestTarget.toolCallCount, enrichedTrajectory.totalToolCalls),
+                loopCount: Math.max(latestTarget.loopCount, enrichedTrajectory.errorLoopCount)
               }
             : {})
         },
         { tokenMedians, offsetsByTask: alignment.offsetsByTask }
       )
 
-      const updated = runs.map((r) => (r.id === runId ? rescoredTarget : r))
+      const updated = latestRuns.map((r) => (r.id === runId ? rescoredTarget : r))
       await saveStoredRuns(orca, updated)
       await syncCalibrationStore(orca, updated)
-      const biasNote = routing.crossFamily
-        ? 'Cross-Family'
-        : routing.singleCliFallback
-          ? 'Fallback 1 CLI cùng họ'
-          : 'cùng họ model'
-      const calNote =
-        calibrationExamples.length > 0 ? ` · ${calibrationExamples.length} mẫu hiệu chuẩn` : ''
-      lastNotice = `AI Judge [${routing.cli} · ${biasNote}${calNote}] đã chấm "${target.title}": ${rescoredTarget.finalScore.toFixed(1)}★.`
+      return rescoredTarget
+    }
+
+    const runBatchItem = async (
+      queuedRun: EvaluatedRun,
+      status: DeepEvalConfigStatus
+    ): Promise<
+      | { outcome: 'succeeded' }
+      | { outcome: 'skipped' }
+      | { outcome: 'failed'; error: BatchDeepEvalItemError }
+    > => {
+      const latestRuns = await readStoredRuns(orca)
+      const currentRun = latestRuns.find((r) => r.id === queuedRun.id)
+      if (!currentRun || currentRun.deepEval) {
+        return { outcome: 'skipped' }
+      }
+
+      try {
+        const storedCases = await readStoredCalibrationCases(orca)
+        const evaluated = await evaluateSingleRunWithCliJudge(
+          currentRun,
+          status,
+          latestRuns,
+          storedCases
+        )
+        const saved = await persistDeepEvalResult(currentRun.id, evaluated.deepEval)
+        return saved ? { outcome: 'succeeded' } : { outcome: 'skipped' }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err)
+        return {
+          outcome: 'failed',
+          error: {
+            runId: currentRun.id,
+            title: currentRun.title,
+            message: msg.slice(0, 220)
+          }
+        }
+      }
+    }
+
+    const executeBatchLoop = async (
+      queue: readonly EvaluatedRun[],
+      status: DeepEvalConfigStatus,
+      initialSkipped: number
+    ): Promise<void> => {
+      let succeeded = 0
+      let failed = 0
+      let skipped = initialSkipped
+      let processed = 0
+      const errors: BatchDeepEvalItemError[] = []
+
+      try {
+        for (let idx = 0; idx < queue.length; idx += 1) {
+          if (batchState.cancelRequested) break
+
+          const itemResult = await runBatchItem(queue[idx], status)
+          processed = idx + 1
+          if (itemResult.outcome === 'succeeded') succeeded += 1
+          else if (itemResult.outcome === 'skipped') skipped += 1
+          else {
+            failed += 1
+            errors.push(itemResult.error)
+          }
+
+          const hasMore = idx + 1 < queue.length
+          if (!hasMore || batchState.cancelRequested) {
+            batchState = {
+              ...batchState,
+              processed,
+              succeeded,
+              failed,
+              skipped,
+              errors: [...errors]
+            }
+            continue
+          }
+
+          const nextRun = queue[idx + 1]
+          const progressMsg = `Đang chấm AI Judge ${processed + 1}/${queue.length}: "${nextRun.title}" (xong ${succeeded}, lỗi ${failed})...`
+          batchState = {
+            ...batchState,
+            processed,
+            succeeded,
+            failed,
+            skipped,
+            currentRunId: nextRun.id,
+            currentTitle: nextRun.title,
+            message: progressMsg,
+            errors: [...errors]
+          }
+          lastNotice = progressMsg
+          await buildAndSyncUi()
+        }
+
+        const cancelled = batchState.cancelRequested
+        const remaining = Math.max(0, queue.length - processed)
+        const summary = cancelled
+          ? `Đã dừng chấm AI Judge hàng loạt: đã chấm ${succeeded}/${queue.length}, bỏ qua ${skipped}, lỗi ${failed}${remaining > 0 ? `, chưa chấm ${remaining}` : ''}.`
+          : `Hoàn tất chấm AI Judge hàng loạt: đã chấm ${succeeded}/${queue.length}, bỏ qua ${skipped}, lỗi ${failed}.`
+
+        batchState = {
+          ...batchState,
+          running: false,
+          cancelRequested: false,
+          status: cancelled ? 'cancelled' : 'completed',
+          processed,
+          succeeded,
+          failed,
+          skipped,
+          currentRunId: null,
+          currentTitle: null,
+          message: summary,
+          errors: [...errors],
+          finishedAt: now()
+        }
+        lastNotice = summary
+        await buildAndSyncUi()
+      } catch (unexpectedErr) {
+        const msg = unexpectedErr instanceof Error ? unexpectedErr.message : String(unexpectedErr)
+        const summary = `Chấm AI Judge hàng loạt dừng do lỗi không mong muốn: ${msg.slice(0, 200)} (đã chấm ${succeeded}/${queue.length}, bỏ qua ${skipped}, lỗi ${failed}).`
+        batchState = {
+          ...batchState,
+          running: false,
+          cancelRequested: false,
+          status: 'completed',
+          processed,
+          succeeded,
+          failed,
+          skipped,
+          currentRunId: null,
+          currentTitle: null,
+          message: summary,
+          errors: [...errors],
+          finishedAt: now()
+        }
+        lastNotice = summary
+        await buildAndSyncUi()
+      } finally {
+        batchLockHeld = false
+      }
+    }
+
+    orca.panels.handle('eval.runDeepEval', async ({ runId }: { runId: string }) => {
+      if (batchLockHeld) {
+        throw new Error('Đang chấm hàng loạt AI Judge. Vui lòng đợi hoàn tất hoặc bấm Dừng.')
+      }
+      if (singleDeepEvalRunning) {
+        throw new Error('Đang chấm AI Judge cho một phiên khác. Vui lòng đợi hoàn tất.')
+      }
+
+      singleDeepEvalRunning = true
+      try {
+        let status = await getDeepEvalStatus()
+        if (status.availableClis.length === 0) {
+          status = await getDeepEvalStatus(true)
+        }
+
+        const runs = await readStoredRuns(orca)
+        const target = runs.find((r) => r.id === runId)
+        if (!target) {
+          throw new Error('Không tìm thấy phiên chạy cần chấm AI Judge.')
+        }
+
+        const storedCases = await readStoredCalibrationCases(orca)
+        const { deepEval, routing, calibrationCount } = await evaluateSingleRunWithCliJudge(
+          target,
+          status,
+          runs,
+          storedCases
+        )
+        const rescoredTarget = await persistDeepEvalResult(runId, deepEval)
+        if (!rescoredTarget) {
+          throw new Error('Phiên chạy đã bị xóa trước khi lưu kết quả AI Judge.')
+        }
+
+        const biasNote = routing.crossFamily
+          ? 'Cross-Family'
+          : routing.singleCliFallback
+            ? 'Fallback 1 CLI cùng họ'
+            : 'cùng họ model'
+        const calNote = calibrationCount > 0 ? ` · ${calibrationCount} mẫu hiệu chuẩn` : ''
+        lastNotice = `AI Judge [${routing.cli} · ${biasNote}${calNote}] đã chấm "${target.title}": ${rescoredTarget.finalScore.toFixed(1)}★.`
+        return buildAndSyncUi()
+      } finally {
+        singleDeepEvalRunning = false
+      }
+    })
+
+    orca.panels.handle(
+      'eval.runBatchDeepEval',
+      async (filter?: BatchDeepEvalFilter) => {
+        if (batchLockHeld) {
+          throw new Error('Đang chấm hàng loạt AI Judge. Vui lòng đợi hoàn tất hoặc bấm Dừng.')
+        }
+        if (singleDeepEvalRunning) {
+          throw new Error('Đang chấm AI Judge cho một phiên riêng lẻ. Vui lòng đợi hoàn tất.')
+        }
+
+        batchLockHeld = true
+        let handedOffToLoop = false
+        try {
+          let status = await getDeepEvalStatus()
+          if (status.availableClis.length === 0) {
+            status = await getDeepEvalStatus(true)
+          }
+          if (status.availableClis.length === 0) {
+            throw new Error(
+              'Không tìm thấy CLI Judge nào (agy, claude, codex). Hãy cài ít nhất 1 CLI trên máy trước khi chấm hàng loạt.'
+            )
+          }
+          if (status.judgeMode !== 'auto' && !status.availableClis.includes(status.judgeMode)) {
+            throw new Error(
+              `CLI Judge cố định "${status.judgeMode}" hiện chưa có trên máy. Hãy đổi sang Tự động hoặc cài CLI này.`
+            )
+          }
+
+          const runs = await readStoredRuns(orca)
+          const selection = selectRunsForBatchDeepEval(runs, filter)
+          const totalSkipped = selection.skippedAlreadyJudged + selection.skippedInvalid
+
+          if (selection.eligible.length === 0) {
+            const msg =
+              selection.totalInScope === 0
+                ? 'Không có phiên nào khớp bộ lọc để chấm AI Judge.'
+                : `Không còn phiên nào cần chấm AI Judge (đã bỏ qua ${totalSkipped} phiên).`
+            batchState = {
+              ...createIdleBatchState(),
+              status: 'completed',
+              skipped: totalSkipped,
+              message: msg,
+              startedAt: now(),
+              finishedAt: now()
+            }
+            lastNotice = msg
+            return buildAndSyncUi()
+          }
+
+          const firstRun = selection.eligible[0]
+          const startMsg = `Đang chấm AI Judge 1/${selection.eligible.length}: "${firstRun.title}"...`
+          batchState = {
+            running: true,
+            cancelRequested: false,
+            status: 'running',
+            total: selection.eligible.length,
+            processed: 0,
+            succeeded: 0,
+            failed: 0,
+            skipped: totalSkipped,
+            currentRunId: firstRun.id,
+            currentTitle: firstRun.title,
+            message: startMsg,
+            errors: [],
+            startedAt: now(),
+            finishedAt: null
+          }
+          lastNotice = startMsg
+          const initialSnap = await buildAndSyncUi()
+
+          handedOffToLoop = true
+          void executeBatchLoop(selection.eligible, status, totalSkipped)
+          return initialSnap
+        } finally {
+          if (!handedOffToLoop) {
+            batchLockHeld = false
+          }
+        }
+      }
+    )
+
+    orca.panels.handle('eval.cancelBatchDeepEval', async () => {
+      if (!batchLockHeld || !batchState.running) {
+        lastNotice = 'Hiện không có tiến trình chấm AI Judge hàng loạt nào đang chạy.'
+        return buildAndSyncUi()
+      }
+      const currentStep = Math.min(batchState.processed + 1, batchState.total)
+      batchState = {
+        ...batchState,
+        cancelRequested: true,
+        message: `Đang dừng chấm AI Judge sau phiên hiện tại (${currentStep}/${batchState.total})...`
+      }
+      lastNotice = batchState.message
       return buildAndSyncUi()
     })
 
@@ -1648,6 +1962,9 @@ export function createWorker(deps: WorkerDeps = {}) {
     })
 
     orca.panels.handle('eval.clearAll', async () => {
+      if (batchLockHeld && batchState.running) {
+        batchState = { ...batchState, cancelRequested: true }
+      }
       await saveStoredRuns(orca, [])
       await orca.storage.set(STORAGE_CALIBRATION_KEY, [])
       lastNotice = 'Đã xóa toàn bộ lịch sử đánh giá.'
