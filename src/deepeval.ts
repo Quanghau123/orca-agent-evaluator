@@ -445,6 +445,13 @@ export function extractEvidenceFromTranscript(rawJsonl: string): TranscriptEvide
 
       // 0. Antigravity structured transcript format (`USER_INPUT`, `PLANNER_RESPONSE`, `GENERIC`, `SYSTEM_MESSAGE`)
       if (entry.type === 'SYSTEM_MESSAGE') {
+        if (
+          typeof entry.content === 'string' &&
+          /Task\s+id\s+"[^"]+"\s+finished\s+with\s+result:/i.test(entry.content)
+        ) {
+          const isErr = /Command\s+exited\s+with\s+code\s+[1-9]/i.test(entry.content)
+          recordToolResult(entry.content, isErr)
+        }
         continue
       }
       if (entry.type === 'USER_INPUT') {
@@ -474,7 +481,18 @@ export function extractEvidenceFromTranscript(rawJsonl: string): TranscriptEvide
         continue
       }
 
-      // 1. Codex rollout format (`response_item`)
+      // 1. Codex rollout format (`response_item` + `event_msg` CommandExecution)
+      if (entry.type === 'event_msg' && entry.payload?.type === 'item_completed') {
+        const item = (entry.payload as { item?: { type?: string; command?: unknown; aggregated_output?: unknown; exit_code?: number } }).item
+        if (item?.type === 'CommandExecution') {
+          const cmd = Array.isArray(item.command) ? item.command.join(' ') : String(item.command ?? '')
+          if (cmd) recordToolCall('CommandExecution', { command: cmd })
+          if (typeof item.aggregated_output === 'string' && item.aggregated_output.trim()) {
+            recordToolResult(item.aggregated_output, typeof item.exit_code === 'number' && item.exit_code !== 0)
+          }
+        }
+        continue
+      }
       if (entry.type === 'response_item' && entry.payload) {
         const p = entry.payload
         if (p.type === 'function_call' || p.type === 'custom_tool_call') {
@@ -565,7 +583,7 @@ export function formatTranscriptForDeepEval(rawJsonl: string): string {
 export function readTranscriptEvidenceForEval(sessionId: string | null): TranscriptEvidence | null {
   if (!sessionId) return null
   const transcriptPath =
-    findAntigravityTranscriptFile(sessionId) ??
+    findAntigravityTranscriptFile(sessionId, { preferFull: true }) ??
     findCodexRolloutFile(sessionId) ??
     findClaudeTranscriptFile(sessionId)
   if (!transcriptPath) return null
@@ -594,7 +612,7 @@ export function readTranscriptExcerptForEval(sessionId: string | null): string {
 export function readTranscriptTrajectoryForEval(sessionId: string | null): TrajectorySummary | null {
   if (!sessionId) return null
   const transcriptPath =
-    findAntigravityTranscriptFile(sessionId) ??
+    findAntigravityTranscriptFile(sessionId, { preferFull: true }) ??
     findCodexRolloutFile(sessionId) ??
     findClaudeTranscriptFile(sessionId)
   if (!transcriptPath) return null

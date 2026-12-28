@@ -2,7 +2,20 @@ import { execFile } from 'node:child_process'
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
-import { extractSkillsFromTranscript } from './classifier'
+import {
+  extractSkillsFromTranscript,
+  extractTokensFromTranscript,
+  extractVerificationSignalsFromTranscript
+} from './classifier'
+import type { BuildSignal, TestSignal } from './protocol'
+
+export type LocalTranscriptTelemetry = {
+  skills: string[]
+  totalTokens: number
+  buildSignal: BuildSignal
+  testSignal: TestSignal
+  commandLogs: string
+}
 
 export type GitDiffStats = {
   files: number
@@ -35,6 +48,7 @@ export type GitAfterSnapshot = {
 const ZERO_STATS: GitDiffStats = { files: 0, insertions: 0, deletions: 0 }
 const VALID_SESSION_ID_PATTERN = /^[A-Za-z0-9_-]{8,128}$/
 const MAX_UNTRACKED_FILE_BYTES = 64 * 1024
+const MAX_FULL_TRANSCRIPT_BYTES = 25 * 1024 * 1024
 
 const IGNORED_PATCH_PATH_PATTERNS: readonly RegExp[] = [
   /(?:^|\/)(?:package-lock\.json|pnpm-lock\.yaml|yarn\.lock|bun\.lockb)$/i,
@@ -432,10 +446,13 @@ export async function captureGitAfterSnapshot(
 
 /**
  * Locates an Antigravity session transcript file on disk by sessionId.
- * Formula: Search Orca `agy-sessions/<profile>/brain/<sessionId>/.system_generated/logs/transcript.jsonl`.
+ * Formula: Search Orca `agy-sessions/<profile>/brain/<sessionId>/.system_generated/logs/` for `transcript_full.jsonl` (when preferFull and <= 25 MB) or `transcript.jsonl`.
  * Warning: Validates sessionId syntax to prevent path traversal.
  */
-export function findAntigravityTranscriptFile(sessionId: string): string | null {
+export function findAntigravityTranscriptFile(
+  sessionId: string,
+  options?: { preferFull?: boolean }
+): string | null {
   if (!VALID_SESSION_ID_PATTERN.test(sessionId)) return null
 
   const roots: string[] = []
@@ -451,15 +468,18 @@ export function findAntigravityTranscriptFile(sessionId: string): string | null 
     if (!existsSync(base)) continue
     try {
       for (const profile of readdirSync(base)) {
-        const transcriptPath = join(
-          base,
-          profile,
-          'brain',
-          sessionId,
-          '.system_generated',
-          'logs',
-          'transcript.jsonl'
-        )
+        const logsDir = join(base, profile, 'brain', sessionId, '.system_generated', 'logs')
+        if (options?.preferFull) {
+          const fullPath = join(logsDir, 'transcript_full.jsonl')
+          if (existsSync(fullPath)) {
+            try {
+              if (statSync(fullPath).size <= MAX_FULL_TRANSCRIPT_BYTES) return fullPath
+            } catch {
+              // Fall back to compact transcript.
+            }
+          }
+        }
+        const transcriptPath = join(logsDir, 'transcript.jsonl')
         if (existsSync(transcriptPath)) return transcriptPath
       }
     } catch {
@@ -470,31 +490,33 @@ export function findAntigravityTranscriptFile(sessionId: string): string | null 
 }
 
 /**
- * Locates a Codex rollout JSONL file under `~/.codex/sessions` matching sessionId.
- * Formula: Breadth-first scan of `~/.codex/sessions` for `.jsonl` filenames containing sessionId.
+ * Locates a Codex rollout JSONL file under `~/.codex/sessions` or `~/.codex/archived_sessions` matching sessionId.
+ * Formula: Breadth-first scan of active and archived Codex session directories for `.jsonl` filenames containing sessionId.
  * Warning: Validates sessionId syntax and ignores unreadable subdirectories.
  */
 export function findCodexRolloutFile(sessionId: string): string | null {
   if (!VALID_SESSION_ID_PATTERN.test(sessionId)) return null
   const home = homedir()
   if (!home) return null
-  const codexRoot = join(home, '.codex', 'sessions')
-  if (!existsSync(codexRoot)) return null
 
-  const queue: string[] = [codexRoot]
-  while (queue.length > 0) {
-    const dir = queue.pop()!
-    try {
-      for (const entry of readdirSync(dir)) {
-        const full = join(dir, entry)
-        if (entry.endsWith('.jsonl')) {
-          if (entry.includes(sessionId)) return full
-        } else if (!entry.includes('.')) {
-          queue.push(full)
+  const roots = [join(home, '.codex', 'sessions'), join(home, '.codex', 'archived_sessions')]
+  for (const codexRoot of roots) {
+    if (!existsSync(codexRoot)) continue
+    const queue: string[] = [codexRoot]
+    while (queue.length > 0) {
+      const dir = queue.pop()!
+      try {
+        for (const entry of readdirSync(dir)) {
+          const full = join(dir, entry)
+          if (entry.endsWith('.jsonl')) {
+            if (entry.includes(sessionId)) return full
+          } else if (!entry.includes('.')) {
+            queue.push(full)
+          }
         }
+      } catch {
+        // Ignore unreadable directories.
       }
-    } catch {
-      // Ignore unreadable directories.
     }
   }
   return null
@@ -536,21 +558,65 @@ export function findClaudeTranscriptFile(sessionId: string): string | null {
 }
 
 /**
+ * Reads structured telemetry (skills, totalTokens, buildSignal, testSignal, commandLogs) from a local transcript in one pass.
+ * Formula: Locate Antigravity (preferring transcript_full.jsonl <= 25 MB), Codex, or Claude JSONL and extract all telemetry fields.
+ * Warning: Returns null when no local transcript exists on disk; never mutates session files.
+ */
+export function readLocalTranscriptTelemetry(sessionId: string): LocalTranscriptTelemetry | null {
+  const path =
+    findAntigravityTranscriptFile(sessionId, { preferFull: true }) ??
+    findCodexRolloutFile(sessionId) ??
+    findClaudeTranscriptFile(sessionId)
+  if (!path) return null
+  try {
+    const raw = readFileSync(path, 'utf8')
+    const verification = extractVerificationSignalsFromTranscript(raw)
+    return {
+      skills: extractSkillsFromTranscript(raw),
+      totalTokens: extractTokensFromTranscript(raw),
+      buildSignal: verification.buildSignal,
+      testSignal: verification.testSignal,
+      commandLogs: verification.commandLogs
+    }
+  } catch {
+    return null
+  }
+}
+
+/**
  * Extracts skill names from local Orca/Antigravity, Codex, or Claude session transcript if present on disk.
- * Formula: Locate transcript JSONL across all 3 agent directories and scan SKILL.md paths.
+ * Formula: Locate transcript JSONL across all 3 agent directories and extract genuinely read/invoked skills.
  * Warning: Never stores or returns conversation text; only returns deduplicated skill identifiers.
  */
 export function readSkillsFromLocalSessionTranscript(sessionId: string): string[] {
-  const path =
-    findAntigravityTranscriptFile(sessionId) ??
-    findCodexRolloutFile(sessionId) ??
-    findClaudeTranscriptFile(sessionId)
-  if (!path) return []
-  try {
-    const raw = readFileSync(path, 'utf8')
-    return extractSkillsFromTranscript(raw)
-  } catch {
-    return []
+  return readLocalTranscriptTelemetry(sessionId)?.skills ?? []
+}
+
+/**
+ * Extracts total token usage from local Antigravity, Codex, or Claude session transcript if present on disk.
+ * Formula: Delegate to readLocalTranscriptTelemetry and return totalTokens (0 when unavailable).
+ * Warning: Read-only fallback when host `agent.listSessions` reports totalTokens = 0.
+ */
+export function readTokensFromLocalSessionTranscript(sessionId: string): number {
+  return readLocalTranscriptTelemetry(sessionId)?.totalTokens ?? 0
+}
+
+/**
+ * Extracts build/test verification signals and bounded command logs from a local session transcript.
+ * Formula: Delegate to readLocalTranscriptTelemetry and return buildSignal, testSignal, and commandLogs.
+ * Warning: Returns unknown signals cleanly when transcript is missing or ran no build/test commands.
+ */
+export function readVerificationSignalsFromLocalSessionTranscript(sessionId: string): {
+  buildSignal: BuildSignal
+  testSignal: TestSignal
+  commandLogs: string
+} {
+  const tel = readLocalTranscriptTelemetry(sessionId)
+  if (!tel) return { buildSignal: 'unknown', testSignal: 'unknown', commandLogs: '' }
+  return {
+    buildSignal: tel.buildSignal,
+    testSignal: tel.testSignal,
+    commandLogs: tel.commandLogs
   }
 }
 
