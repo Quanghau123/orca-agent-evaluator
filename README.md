@@ -140,6 +140,13 @@ Chạy theo yêu cầu khi người dùng bấm **`Chấm AI Judge`** bằng **t
 
 ---
 
+## Lưu trữ, Giới hạn phiên & Bảo vệ IPC
+
+- **Giới hạn lưu trữ tối đa `50` phiên gần nhất (`MAX_STORED_RUNS = 50`):** Tự động xoay vòng theo cơ chế ring-buffer, **ưu tiên giữ lại các phiên đã chấm AI Judge hoặc đã có `userVote` (`Tốt` / `Chưa ổn`)** trước khi lấp đầy các vị trí còn lại bằng các phiên thường mới nhất.
+- **Gọn hóa bằng chứng & Bảo vệ ngưỡng IPC (`< 262,144` bytes):** Chỉ giữ raw prompt, command logs và diff patch đã giới hạn dung lượng cho tối đa `15` phiên gần nhất trong `storage.json`; mọi snapshot gửi qua IPC đều lược bỏ dữ liệu thô và nén dần nếu cần để luôn nằm dưới ngưỡng `256 KB`.
+
+---
+
 ## Kiểm thử phát triển
 
 ```bash

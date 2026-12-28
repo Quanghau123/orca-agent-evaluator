@@ -1,5 +1,5 @@
 import { assert, mockHost, mount, test } from 'orca/testing'
-import type { EvalSnapshot, EvaluatedRun } from './protocol'
+import { MAX_STORED_RUNS, type EvalSnapshot, type EvaluatedRun } from './protocol'
 import * as panelModule from './panel'
 
 const BASE_RUN: EvaluatedRun = {
@@ -919,6 +919,39 @@ test('panel caps Smart Triage and filtered batch AI Judge button count strictly 
 
   await panel.press(capFilteredBtn!)
   assert.deepEqual(receivedFilter, { mode: 'filtered', maxRuns: 10 })
+
+  await panel.unmount()
+})
+
+test('panel renders full 50-run retention snapshot across 5 pages of 10 runs without errors', async () => {
+  assert.equal(MAX_STORED_RUNS, 50)
+  const fiftyRuns: EvaluatedRun[] = Array.from({ length: MAX_STORED_RUNS }, (_, i) => ({
+    ...BASE_RUN,
+    id: `cap_${i + 1}`,
+    title: `Retained Session #${String(i + 1).padStart(2, '0')}`,
+    finishedAt: 1_700_000_000_000 + (i + 1) * 60_000
+  }))
+
+  const host = mockHost({
+    requests: {
+      'eval.getSnapshot': {
+        ...SAMPLE_SNAPSHOT,
+        totalRuns: fiftyRuns.length,
+        runs: fiftyRuns
+      }
+    }
+  })
+
+  const panel = await mount(panelModule, { host })
+  await panel.settled()
+  assert.deepEqual(panel.errors, [])
+  assert.deepEqual(panel.warnings, [])
+  assert.ok(panel.find({ text: '50/50 phiên' }))
+  assert.ok(panel.find({ text: /Hiển thị 1–10 \/ 50 phiên gần nhất/ }))
+  assert.ok(panel.find({ text: 'Trang 1 / 5' }))
+  assert.ok(panel.find({ text: 'Retained Session #50' }))
+  assert.ok(panel.find({ text: 'Retained Session #41' }))
+  assert.equal(panel.find({ text: 'Retained Session #40' }), null)
 
   await panel.unmount()
 })

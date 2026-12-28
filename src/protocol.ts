@@ -141,7 +141,7 @@ export type DeepEvalConfigStatus = {
 
 export type BatchDeepEvalMode = 'suspect' | 'filtered'
 
-export const MAX_STORED_RUNS = 100
+export const MAX_STORED_RUNS = 50
 export const MAX_IPC_SNAPSHOT_BYTES = 262_144
 export const DEFAULT_BATCH_MAX_RUNS = 10
 

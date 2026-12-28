@@ -2655,7 +2655,9 @@ test('Bulk cleanup eval.deleteRuns removes selected runs atomically and updates 
   await worker.deactivate()
 })
 
-test('Perf & Retention: ring-buffer caps storage at 100 runs prioritizing judged/voted runs and trims heavy fields', async () => {
+test('Perf & Retention: ring-buffer caps storage at 50 runs prioritizing judged/voted runs and trims heavy fields', async () => {
+  assert.equal(MAX_STORED_RUNS, 50)
+
   const mkHeavy = (idx: number, overrides: Partial<EvaluatedRun> = {}): EvaluatedRun => ({
     id: `ret_${idx}`,
     sessionId: `sess_ret_${idx}`,
@@ -2694,8 +2696,8 @@ test('Perf & Retention: ring-buffer caps storage at 100 runs prioritizing judged
     ...overrides
   })
 
-  // 130 runs: oldest 10 have deepEval, next 10 have userVote, newest 110 are regular unjudged/unvoted
-  const all130: EvaluatedRun[] = Array.from({ length: 130 }, (_, i) => {
+  // 80 runs: oldest 10 have deepEval, next 10 have userVote, newest 60 are regular unjudged/unvoted
+  const all80: EvaluatedRun[] = Array.from({ length: 80 }, (_, i) => {
     const idx = i + 1
     if (idx <= 10) {
       return mkHeavy(idx, {
@@ -2714,9 +2716,9 @@ test('Perf & Retention: ring-buffer caps storage at 100 runs prioritizing judged
     return mkHeavy(idx)
   })
 
-  // 1. Pure ring-buffer retention keeps exactly 100 runs, preserving all 20 judged/voted runs and dropping oldest 30 regular runs (21..50)
-  const retained = applyRunRetention(all130, MAX_STORED_RUNS)
-  assert.equal(retained.length, 100)
+  // 1. Pure ring-buffer retention keeps exactly 50 runs, preserving all 20 judged/voted runs and dropping oldest 30 regular runs (21..50)
+  const retained = applyRunRetention(all80, MAX_STORED_RUNS)
+  assert.equal(retained.length, 50)
   const retainedIds = new Set(retained.map((r) => r.id))
   for (let i = 1; i <= 20; i += 1) {
     assert.ok(retainedIds.has(`ret_${i}`), `Expected protected run ret_${i} to be preserved`)
@@ -2724,22 +2726,31 @@ test('Perf & Retention: ring-buffer caps storage at 100 runs prioritizing judged
   for (let i = 21; i <= 50; i += 1) {
     assert.equal(retainedIds.has(`ret_${i}`), false, `Expected oldest regular run ret_${i} to be pruned`)
   }
-  for (let i = 51; i <= 130; i += 1) {
+  for (let i = 51; i <= 80; i += 1) {
     assert.ok(retainedIds.has(`ret_${i}`), `Expected newest regular run ret_${i} to be kept`)
   }
 
-  // 2. Worker syncSessions enforces 100-run retention cap and compacts heavy fields in storage.json
+  // 1b. When protected runs alone exceed 50, retention keeps the 50 newest protected runs
+  const protected60: EvaluatedRun[] = Array.from({ length: 60 }, (_, i) =>
+    mkHeavy(i + 1, { userVote: 'up' })
+  )
+  const retainedProtected = applyRunRetention(protected60, MAX_STORED_RUNS)
+  assert.equal(retainedProtected.length, 50)
+  assert.equal(retainedProtected[0].id, 'ret_60')
+  assert.equal(retainedProtected[49].id, 'ret_11')
+
+  // 2. Worker syncSessions enforces 50-run retention cap and compacts heavy fields in storage.json
   const host = mockHost({
-    storage: { 'eval.runs.v1': all130 as unknown as import('orca').JsonValue },
+    storage: { 'eval.runs.v1': all80 as unknown as import('orca').JsonValue },
     results: { 'agent.listSessions': { sessions: [], truncated: false } }
   })
   const worker = await mountWorker({ default: createWorker() }, { host })
   const synced = await worker.request('eval.syncSessions')
-  assert.equal(synced.totalRuns, 100)
-  assert.equal(synced.runs.length, 100)
+  assert.equal(synced.totalRuns, 50)
+  assert.equal(synced.runs.length, 50)
 
   const storedAfter = host.data().storage['eval.runs.v1'] as EvaluatedRun[]
-  assert.equal(storedAfter.length, 100)
+  assert.equal(storedAfter.length, 50)
   assert.ok(storedAfter.some((r) => r.id === 'ret_1'))
   assert.ok(storedAfter.some((r) => r.id === 'ret_20'))
   assert.equal(storedAfter.some((r) => r.id === 'ret_21'), false)
@@ -2758,113 +2769,120 @@ test('Perf & Retention: ring-buffer caps storage at 100 runs prioritizing judged
   await worker.deactivate()
 })
 
-test('IPC Guard: eval.getSnapshot and eval.syncSessions stay strictly under 262,144 bytes with 100 heavy runs', async () => {
-  const heavy100: EvaluatedRun[] = Array.from({ length: 100 }, (_, i) => ({
-    id: `ipc_${i + 1}`,
-    sessionId: `sess_ipc_${i + 1}`,
-    terminalId: `term_${i + 1}`,
-    agent: i % 3 === 0 ? 'claude' : i % 3 === 1 ? 'codex' : 'antigravity',
-    workspaceId: 'ws_heavy',
-    workspaceName: 'orca-agent-evaluator',
-    title: `Phiên đánh giá hiệu năng rất dài số ${i + 1} với nhiều ký tự tiếng Việt có dấu để kiểm tra ngưỡng UTF-8`,
-    taskType: 'feature',
-    taskMode: 'code',
-    skillsUsed: ['aiagent-flow', 'aiagent-test-crafting', 'code-clean-pragmatic'],
-    outcome: 'success',
-    firstPass: true,
-    reworkCount: 0,
-    blockedCount: 0,
-    toolCallCount: 15,
-    loopCount: 0,
-    trajectory: {
-      totalToolCalls: 15,
-      successfulToolCalls: 14,
-      failedToolCalls: 1,
-      toolSuccessRate: 0.93,
-      errorLoopCount: 0,
-      oscillationLoopCount: 0,
-      repeatedErrorCount: 0,
-      editedWithoutReadCount: 0,
-      editedAfterLastVerify: false
-    },
-    durationMs: 180_000,
-    totalTokens: 45_000,
-    diffFiles: 4,
-    diffInsertions: 120,
-    diffDeletions: 30,
-    testSignal: 'pass',
-    buildSignal: 'pass',
-    fullPrompt: 'Prompt rất dài tiếng Việt '.repeat(250),
-    commandLogs: 'Log chạy test rất dài '.repeat(250),
-    diffPatchExcerpt: 'diff --git a/src/worker.ts b/src/worker.ts\n+const x = 1;\n'.repeat(200),
-    changedFiles: Array.from({ length: 40 }, (_, k) => `src/module_${k}/index.ts`),
-    baselineSha: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
-    afterSha: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
-    autoScore: 4.7,
-    finalScore: 4.7,
-    confidence: 'verified',
-    userVote: null,
-    deepEval: {
-      score01: 0.92,
-      stars: 4.7,
-      reason: 'Nhận xét chi tiết của AI Judge bằng tiếng Việt với nhiều bằng chứng thực tế '.repeat(12),
-      metric: 'CLI Judge 3D (claude)',
-      evaluatedAt: 1_700_000_000_000 + i * 1_000,
-      judgeCli: 'claude',
-      judgeProvider: 'claude',
-      judgeModel: 'claude-sonnet-4-5',
-      crossFamily: true,
-      dimensions: {
-        taskCompletion: {
-          score01: 0.95,
-          reason: 'Hoàn thành đầy đủ các yêu cầu nghiệp vụ trong đặc tả '.repeat(8),
-          evidences: [
-            'Bằng chứng 1 với chi tiết hàm và đường dẫn file trong dự án '.repeat(5),
-            'Bằng chứng 2 kiểm chứng toàn bộ luồng dữ liệu đầu cuối '.repeat(5),
-            'Bằng chứng 3 đã chạy đủ unit test và typecheck '.repeat(5)
-          ],
-          redFlags: []
-        },
-        groundedClaims: {
-          score01: 0.9,
-          reason: 'Mọi tuyên bố đều khớp log build/test và git diff thực tế '.repeat(8),
-          evidences: ['Khớp log orca plugin test 24/24 pass '.repeat(5)],
-          redFlags: []
-        },
-        diffHygiene: {
-          score01: 0.9,
-          reason: 'Diff gọn gàng không chạm file thừa '.repeat(8),
-          evidences: ['Chỉ chỉnh sửa các file trong phạm vi task '.repeat(5)],
-          redFlags: []
+test('IPC Guard: eval.getSnapshot and eval.syncSessions stay strictly under 262,144 bytes with 50 heavy runs', async () => {
+  const makeHeavyRuns = (count: number): EvaluatedRun[] =>
+    Array.from({ length: count }, (_, i) => ({
+      id: `ipc_${i + 1}`,
+      sessionId: `sess_ipc_${i + 1}`,
+      terminalId: `term_${i + 1}`,
+      agent: i % 3 === 0 ? 'claude' : i % 3 === 1 ? 'codex' : 'antigravity',
+      workspaceId: 'ws_heavy',
+      workspaceName: 'orca-agent-evaluator',
+      title: `Phiên đánh giá hiệu năng rất dài số ${i + 1} với nhiều ký tự tiếng Việt có dấu để kiểm tra ngưỡng UTF-8`,
+      taskType: 'feature',
+      taskMode: 'code',
+      skillsUsed: ['aiagent-flow', 'aiagent-test-crafting', 'code-clean-pragmatic'],
+      outcome: 'success',
+      firstPass: true,
+      reworkCount: 0,
+      blockedCount: 0,
+      toolCallCount: 15,
+      loopCount: 0,
+      trajectory: {
+        totalToolCalls: 15,
+        successfulToolCalls: 14,
+        failedToolCalls: 1,
+        toolSuccessRate: 0.93,
+        errorLoopCount: 0,
+        oscillationLoopCount: 0,
+        repeatedErrorCount: 0,
+        editedWithoutReadCount: 0,
+        editedAfterLastVerify: false
+      },
+      durationMs: 180_000,
+      totalTokens: 45_000,
+      diffFiles: 4,
+      diffInsertions: 120,
+      diffDeletions: 30,
+      testSignal: 'pass',
+      buildSignal: 'pass',
+      fullPrompt: 'Prompt rất dài tiếng Việt '.repeat(250),
+      commandLogs: 'Log chạy test rất dài '.repeat(250),
+      diffPatchExcerpt: 'diff --git a/src/worker.ts b/src/worker.ts\n+const x = 1;\n'.repeat(200),
+      changedFiles: Array.from({ length: 40 }, (_, k) => `src/module_${k}/index.ts`),
+      baselineSha: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+      afterSha: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+      autoScore: 4.7,
+      finalScore: 4.7,
+      confidence: 'verified',
+      userVote: null,
+      deepEval: {
+        score01: 0.92,
+        stars: 4.7,
+        reason: 'Nhận xét chi tiết của AI Judge bằng tiếng Việt với nhiều bằng chứng thực tế '.repeat(12),
+        metric: 'CLI Judge 3D (claude)',
+        evaluatedAt: 1_700_000_000_000 + i * 1_000,
+        judgeCli: 'claude',
+        judgeProvider: 'claude',
+        judgeModel: 'claude-sonnet-4-5',
+        crossFamily: true,
+        dimensions: {
+          taskCompletion: {
+            score01: 0.95,
+            reason: 'Hoàn thành đầy đủ các yêu cầu nghiệp vụ trong đặc tả '.repeat(8),
+            evidences: [
+              'Bằng chứng 1 với chi tiết hàm và đường dẫn file trong dự án '.repeat(5),
+              'Bằng chứng 2 kiểm chứng toàn bộ luồng dữ liệu đầu cuối '.repeat(5),
+              'Bằng chứng 3 đã chạy đủ unit test và typecheck '.repeat(5)
+            ],
+            redFlags: []
+          },
+          groundedClaims: {
+            score01: 0.9,
+            reason: 'Mọi tuyên bố đều khớp log build/test và git diff thực tế '.repeat(8),
+            evidences: ['Khớp log orca plugin test 24/24 pass '.repeat(5)],
+            redFlags: []
+          },
+          diffHygiene: {
+            score01: 0.9,
+            reason: 'Diff gọn gàng không chạm file thừa '.repeat(8),
+            evidences: ['Chỉ chỉnh sửa các file trong phạm vi task '.repeat(5)],
+            redFlags: []
+          }
         }
-      }
-    },
-    breakdown: {
-      outcomePts: 40,
-      cleanlinessPts: 23,
-      tokenPts: 17,
-      speedPts: 15,
-      total100: 95,
-      voteDelta: 0,
-      tokenBaseline: 50_000,
-      tokenRatio: 0.9,
-      tier2Stars: 4.8,
-      tier3Stars: 4.7
-    },
-    reasons: Array.from({ length: 8 }, (_, k) => `Ghi chú chi tiết số ${k + 1} bằng tiếng Việt `.repeat(6)),
-    startedAt: 1_700_000_000_000 + i * 1_000,
-    finishedAt: 1_700_000_060_000 + i * 1_000
-  }))
+      },
+      breakdown: {
+        outcomePts: 40,
+        cleanlinessPts: 23,
+        tokenPts: 17,
+        speedPts: 15,
+        total100: 95,
+        voteDelta: 0,
+        tokenBaseline: 50_000,
+        tokenRatio: 0.9,
+        tier2Stars: 4.8,
+        tier3Stars: 4.7
+      },
+      reasons: Array.from({ length: 8 }, (_, k) => `Ghi chú chi tiết số ${k + 1} bằng tiếng Việt `.repeat(6)),
+      startedAt: 1_700_000_000_000 + i * 1_000,
+      finishedAt: 1_700_000_060_000 + i * 1_000
+    }))
+
+  const heavy50 = makeHeavyRuns(50)
 
   // Raw unsanitized snapshot would exceed 262,144 bytes
-  const rawSnap = buildEvalSnapshot(heavy100, { lastSyncedAt: 1_700_001_000_000, lastNotice: null })
+  const rawSnap = buildEvalSnapshot(heavy50, { lastSyncedAt: 1_700_001_000_000, lastNotice: null })
+  assert.equal(rawSnap.runs.length, 50)
   assert.ok(utf8JsonByteLength(rawSnap) > MAX_IPC_SNAPSHOT_BYTES)
 
   const directSanitized = sanitizeSnapshotForIpc(rawSnap)
   assert.ok(utf8JsonByteLength(directSanitized) < MAX_IPC_SNAPSHOT_BYTES)
+  assert.equal(directSanitized.runs.length, 50)
 
+  // Legacy oversized storage (> 50 heavy runs) is still capped at 50 runs & < 262,144 bytes on both getSnapshot and syncSessions
+  const heavy70 = makeHeavyRuns(70)
   const host = mockHost({
-    storage: { 'eval.runs.v1': heavy100 as unknown as import('orca').JsonValue },
+    storage: { 'eval.runs.v1': heavy70 as unknown as import('orca').JsonValue },
     results: { 'agent.listSessions': { sessions: [], truncated: false } }
   })
   const worker = await mountWorker({ default: createWorker() }, { host })
@@ -2872,7 +2890,7 @@ test('IPC Guard: eval.getSnapshot and eval.syncSessions stay strictly under 262,
   const getSnap = await worker.request('eval.getSnapshot')
   const getBytes = utf8JsonByteLength(getSnap)
   assert.ok(getBytes < MAX_IPC_SNAPSHOT_BYTES, `eval.getSnapshot exceeded 256KB: ${getBytes} bytes`)
-  assert.equal(getSnap.runs.length, 100)
+  assert.equal(getSnap.runs.length, 50)
   for (const r of getSnap.runs) {
     assert.equal(r.fullPrompt, undefined)
     assert.equal(r.commandLogs, undefined)
@@ -2883,6 +2901,8 @@ test('IPC Guard: eval.getSnapshot and eval.syncSessions stay strictly under 262,
   const syncSnap = await worker.request('eval.syncSessions')
   const syncBytes = utf8JsonByteLength(syncSnap)
   assert.ok(syncBytes < MAX_IPC_SNAPSHOT_BYTES, `eval.syncSessions exceeded 256KB: ${syncBytes} bytes`)
+  assert.equal(syncSnap.totalRuns, 50)
+  assert.equal(syncSnap.runs.length, 50)
 
   // Every posted eval.snapshot event also respects the 256KB IPC budget
   for (const posted of worker.posts.filter((p) => p.event === 'eval.snapshot')) {

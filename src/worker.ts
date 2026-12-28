@@ -351,7 +351,7 @@ function isRetentionProtectedRun(run: EvaluatedRun): boolean {
 /**
  * Applies a ring-buffer retention cap on persisted runs, preserving judged and user-voted runs first.
  * Formula: Keep newest protected runs (deepEval or userVote) up to maxRuns, fill remaining slots with newest regular runs, then sort newest-first.
- * Warning: Guarantees output length <= maxRuns (default 100) without mutating input array.
+ * Warning: Guarantees output length <= maxRuns (default 50) without mutating input array.
  */
 export function applyRunRetention(
   runs: readonly EvaluatedRun[],
